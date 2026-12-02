@@ -19,7 +19,7 @@ use conjure_error::{Error, ErrorType, Internal, SerializableError};
 use conjure_http::client::{ConjureRuntime, JsonEncoding};
 use futures::StreamExt;
 use http::header::RETRY_AFTER;
-use http::{Request, Response, StatusCode};
+use http::{HeaderMap, Request, Response, StatusCode};
 use http_body::Body;
 use http_body_util::BodyExt;
 use serde::Deserialize;
@@ -28,6 +28,20 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use witchcraft_log::{debug, info};
+
+pub(super) fn is_retry_other<B>(response: &Response<B>) -> bool {
+    response.status() == StatusCode::PERMANENT_REDIRECT
+        && response.headers().contains_key(http::header::LOCATION)
+}
+
+pub(super) fn is_node_failure<B>(response: &Response<B>) -> bool {
+    response.status().is_server_error()
+        || (is_retry_other(response)
+            && !response
+                .headers()
+                .get("qos-due-to")
+                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"custom")))
+}
 
 /// A layer which maps raw HTTP responses into Conjure `Error`s.
 ///
@@ -87,7 +101,10 @@ where
     async fn call(&self, req: Request<B1>) -> Result<Self::Response, Self::Error> {
         let response = self.inner.call(req).await?;
 
-        if response.status().is_success() {
+        // Pass RetryOther through so the retry layer can drop the body without waiting for it.
+        if response.status().is_success()
+            || (is_retry_other(&response) && qos_retry_allowed(response.headers()))
+        {
             return Ok(response);
         }
 
@@ -187,6 +204,12 @@ where
             }
         }
     }
+}
+
+fn qos_retry_allowed(headers: &HeaderMap) -> bool {
+    !headers
+        .get("qos-retry-hint")
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"do-not-retry"))
 }
 
 #[cfg(test)]
@@ -370,6 +393,23 @@ mod test {
 
         let remote_error = error.cause().downcast_ref::<RemoteError>().unwrap();
         assert_eq!(remote_error.error(), Some(&service_error));
+    }
+
+    #[test]
+    fn only_node_wide_retry_other_affects_node_selection() {
+        let mut response = Response::builder()
+            .status(StatusCode::PERMANENT_REDIRECT)
+            .body(())
+            .unwrap();
+        assert!(!is_node_failure(&response));
+        response
+            .headers_mut()
+            .insert(http::header::LOCATION, "/other".parse().unwrap());
+        assert!(is_node_failure(&response));
+        response
+            .headers_mut()
+            .insert("Qos-Due-To", "Custom".parse().unwrap());
+        assert!(!is_node_failure(&response));
     }
 
     #[tokio::test]

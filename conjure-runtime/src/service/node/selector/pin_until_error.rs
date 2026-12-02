@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 use crate::rt::time::Instant;
+use crate::service::http_error::is_node_failure;
 use crate::service::node::LimitedNode;
 use crate::service::{Layer, Service};
 use arc_swap::ArcSwap;
@@ -216,7 +217,7 @@ where
         let result = node.wrap(&self.inner, req).await;
 
         let increment_host = match &result {
-            Ok(response) => response.status().is_server_error(),
+            Ok(response) => is_node_failure(response),
             Err(_) => true,
         };
 

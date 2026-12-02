@@ -11,6 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+use crate::service::http_error::is_node_failure;
 use crate::service::node::selector::balanced::reservoir::CoarseExponentialDecayReservoir;
 use crate::service::node::{AcquiredNode, LimitedNode};
 use crate::service::{Layer, Service};
@@ -253,7 +254,7 @@ where
         let result = tracked.wrap(&self.inner, req).await;
 
         match &result {
-            Ok(response) if response.status().is_server_error() => {
+            Ok(response) if is_node_failure(response) => {
                 node.recent_failures.update(FAILURE_WEIGHT);
             }
             Ok(response) if response.status().is_client_error() => {
