@@ -19,7 +19,7 @@ use conjure_error::{Error, ErrorType, Internal, SerializableError};
 use conjure_http::client::{ConjureRuntime, JsonEncoding};
 use futures::StreamExt;
 use http::header::RETRY_AFTER;
-use http::{Request, Response, StatusCode};
+use http::{HeaderMap, Request, Response, StatusCode};
 use http_body::Body;
 use http_body_util::BodyExt;
 use serde::Deserialize;
@@ -99,7 +99,10 @@ where
                     .and_then(|h| h.to_str().ok())
                     .and_then(|s| s.parse().ok())
                     .map(Duration::from_secs);
-                let error = ThrottledError { retry_after };
+                let error = ThrottledError {
+                    retry_after,
+                    retryable: qos_retry_allowed(response.headers()),
+                };
 
                 let e = match self.server_qos {
                     ServerQos::AutomaticRetry => Error::internal_safe(error),
@@ -112,7 +115,9 @@ where
                 Err(e)
             }
             StatusCode::SERVICE_UNAVAILABLE => {
-                let error = UnavailableError(());
+                let error = UnavailableError {
+                    retryable: qos_retry_allowed(response.headers()),
+                };
 
                 let e = match self.server_qos {
                     ServerQos::AutomaticRetry => Error::internal_safe(error),
@@ -189,6 +194,12 @@ where
     }
 }
 
+fn qos_retry_allowed(headers: &HeaderMap) -> bool {
+    !headers
+        .get("qos-retry-hint")
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"do-not-retry"))
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -213,6 +224,53 @@ mod test {
         let request = Request::new(());
         let out = service.call(request).await.unwrap();
         assert_eq!(out.status(), StatusCode::OK);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn qos_retry_hint_controls_automatic_retries() {
+        use crate::service::retry::RetryLayer;
+        use conjure_http::client::{AsyncRequestBody, Endpoint};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for status in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            for (hint, expected_attempts) in [
+                (None, 2),
+                (Some("future-hint"), 2),
+                (Some("do-not-retry"), 1),
+                (Some("DO-NOT-RETRY"), 1),
+            ] {
+                let attempts = AtomicUsize::new(0);
+                let builder = Builder::for_test().max_num_retries(1);
+                let service = RetryLayer::new(&builder).layer(HttpErrorLayer::new(&builder).layer(
+                    service::service_fn(|_| {
+                        attempts.fetch_add(1, Ordering::Relaxed);
+                        let mut response =
+                            Response::builder().status(status).header(RETRY_AFTER, "60");
+                        if let Some(hint) = hint {
+                            response = response.header("Qos-Retry-Hint", hint);
+                        }
+                        async move { Ok(response.body(Empty::<Bytes>::new()).unwrap()) }
+                    }),
+                ));
+                let request = Request::post("/")
+                    .extension(Endpoint::new("service", None, "endpoint", "/"))
+                    .body(AsyncRequestBody::Empty)
+                    .unwrap();
+
+                let error = service.call(request).await.unwrap_err();
+                assert_eq!(attempts.load(Ordering::Relaxed), expected_attempts);
+                assert!(matches!(error.kind(), ErrorKind::Service(_)));
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    let cause = error.cause().downcast_ref::<ThrottledError>().unwrap();
+                    assert_eq!(cause.retry_after, Some(Duration::from_secs(60)));
+                } else {
+                    assert!(error.cause().is::<UnavailableError>());
+                }
+            }
+        }
     }
 
     #[tokio::test]
