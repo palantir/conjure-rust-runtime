@@ -154,9 +154,9 @@
 //! A 503 response or IO error will also cause that host to be temporarily put on "cooldown" so it will not be used by
 //! other requests unless there is no other option.
 //!
-//! Only some requests can be retried. By default, `conjure_runtime` will only retry requests with HTTP methods
-//! identified as idempotent - `GET`, `PUT`, `DELETE`, `HEAD`, `TRACE`, and `OPTIONS`. Non-idempotent requests cannot be
-//! safely retried to avoid the risk of unexpected behavior if the request ends up being applied twice. The
+//! A native client can retry any HTTP method when the TCP connector times out before sending the request.
+//! For other IO errors, the client defaults to retrying only idempotent methods - `GET`, `PUT`, `DELETE`, `HEAD`,
+//! `TRACE`, and `OPTIONS`. Once a request may have reached the server, retrying it can apply the operation twice. The
 //! [`Builder::idempotency()`] and [`ClientFactory::idempotency()`] methods can be used to override this behavior and
 //! have the client assume all or no requests are idempotent. In addition, requests with streaming request bodies can
 //! only be retried if the body had either not started to be written when the error occurred or if it was successfully

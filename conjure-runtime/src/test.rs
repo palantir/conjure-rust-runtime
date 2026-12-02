@@ -184,6 +184,39 @@ fn req() -> request::Builder {
 }
 
 #[tokio::test]
+async fn post_does_not_retry_response_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metrics = std::sync::Arc::new(crate::HostMetricsRegistry::new());
+    let client = Builder::for_test()
+        .uri(
+            format!("http://{}", listener.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+        )
+        .host_metrics(metrics.clone())
+        .read_timeout(Duration::from_millis(100))
+        .max_num_retries(1)
+        .backoff_slot_size(Duration::ZERO)
+        .build()
+        .unwrap();
+    let request = req()
+        .method(Method::POST)
+        .uri("/")
+        .body(AsyncRequestBody::Fixed(Bytes::from_static(b"report")))
+        .unwrap();
+
+    let server = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        socket.read_to_end(&mut request).await.unwrap();
+        assert!(request.ends_with(b"report"));
+    };
+    let (result, ()) = join!(client.send(request), server);
+    assert!(result.is_err());
+    assert_eq!(metrics.hosts().iter().next().unwrap().io_error().count(), 1);
+}
+
+#[tokio::test]
 async fn retry_after_503() {
     let first = AtomicBool::new(true);
     test(
