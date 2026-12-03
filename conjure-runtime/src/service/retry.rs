@@ -42,7 +42,7 @@ use witchcraft_log::info;
 /// All requests that fail with a cause of `ThrottledError` or `UnavailableError` will be retried. Requests failing with
 /// a cause of `RawClientError` or `RemoteError` and a status code of `INTERNAL_SERVER_ERROR` will be retried if the
 /// request is considered idempotent. This is configured by the `Idempotency` enum. A `RawClientError` caused by a read
-/// or write timeout is never retried.
+/// or write timeout after the connection is established is never retried.
 ///
 /// The layer retries up to a specified maximum number of times, applying exponential backoff with full jitter in
 /// between each attempt.

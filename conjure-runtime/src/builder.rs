@@ -271,7 +271,8 @@ impl Builder<Complete> {
 
     /// Sets the read timeout.
     ///
-    /// This timeout applies to socket-level read attempts. A request that hits it is not retried.
+    /// This timeout applies to socket-level read attempts. A request that hits it after the connection is established is
+    /// not retried.
     ///
     /// Defaults to 5 minutes.
     #[inline]
@@ -288,7 +289,8 @@ impl Builder<Complete> {
 
     /// Sets the write timeout.
     ///
-    /// This timeout applies to socket-level write attempts. A request that hits it is not retried.
+    /// This timeout applies to socket-level write attempts. A request that hits it after the connection is established is
+    /// not retried.
     ///
     /// Defaults to 5 minutes.
     #[inline]

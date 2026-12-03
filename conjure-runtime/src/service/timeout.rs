@@ -106,7 +106,6 @@ where
 
         Poll::Ready(Ok(TimeoutStream {
             stream: Box::pin(stream),
-            read_timeout: *this.read_timeout,
         }))
     }
 }
@@ -114,7 +113,6 @@ where
 #[derive(Debug)]
 pub struct TimeoutStream<S> {
     stream: Pin<Box<tokio_io_timeout::TimeoutStream<TokioIo<S>>>>,
-    read_timeout: Duration,
 }
 
 impl<S> Read for TimeoutStream<S>
@@ -140,10 +138,8 @@ where
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         // hyper polls idle connections for reads, which starts the read timer before the next request is sent.
-        let read_timeout = self.read_timeout;
-        self.stream
-            .as_mut()
-            .set_read_timeout_pinned(Some(read_timeout));
+        let read_timeout = self.stream.read_timeout();
+        self.stream.as_mut().set_read_timeout_pinned(read_timeout);
         Pin::new(&mut TokioIo::new(self.stream.as_mut())).poll_write(cx, buf)
     }
 
