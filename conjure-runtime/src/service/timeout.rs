@@ -105,14 +105,16 @@ where
         stream.set_write_timeout(Some(*this.write_timeout));
 
         Poll::Ready(Ok(TimeoutStream {
-            stream: Box::pin(TokioIo::new(stream)),
+            stream: Box::pin(stream),
+            read_timeout: *this.read_timeout,
         }))
     }
 }
 
 #[derive(Debug)]
 pub struct TimeoutStream<S> {
-    stream: Pin<Box<TokioIo<tokio_io_timeout::TimeoutStream<TokioIo<S>>>>>,
+    stream: Pin<Box<tokio_io_timeout::TimeoutStream<TokioIo<S>>>>,
+    read_timeout: Duration,
 }
 
 impl<S> Read for TimeoutStream<S>
@@ -124,7 +126,7 @@ where
         cx: &mut Context<'_>,
         buf: ReadBufCursor<'_>,
     ) -> Poll<io::Result<()>> {
-        self.stream.as_mut().poll_read(cx, buf)
+        Pin::new(&mut TokioIo::new(self.stream.as_mut())).poll_read(cx, buf)
     }
 }
 
@@ -137,15 +139,20 @@ where
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.stream.as_mut().poll_write(cx, buf)
+        // hyper polls idle connections for reads, which starts the read timer before the next request is sent.
+        let read_timeout = self.read_timeout;
+        self.stream
+            .as_mut()
+            .set_read_timeout_pinned(Some(read_timeout));
+        Pin::new(&mut TokioIo::new(self.stream.as_mut())).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.stream.as_mut().poll_flush(cx)
+        Pin::new(&mut TokioIo::new(self.stream.as_mut())).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.stream.as_mut().poll_shutdown(cx)
+        Pin::new(&mut TokioIo::new(self.stream.as_mut())).poll_shutdown(cx)
     }
 }
 
@@ -154,13 +161,14 @@ where
     S: Read + Write + Connection,
 {
     fn connected(&self) -> Connected {
-        self.stream.inner().get_ref().inner().connected()
+        self.stream.get_ref().inner().connected()
     }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+    use std::pin::pin;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::time;
 
@@ -203,6 +211,32 @@ mod test {
             .read_to_end(&mut buf)
             .await
             .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn write_restarts_read_timeout() {
+        time::pause();
+
+        let (client, mut server) = tokio::io::duplex(64);
+        let mut client = Some(client);
+        let mut service = TimeoutLayer::new(
+            &Builder::for_test().read_timeout(Duration::from_secs(9)),
+        )
+        .layer(tower_util::service_fn(move |_| {
+            let client = client.take().unwrap();
+            async move { Ok::<_, ()>(TokioIo::new(client)) }
+        }));
+
+        let mut stream = TokioIo::new(service.call(()).await.unwrap());
+        let mut buf = [0; 8];
+        assert!(futures::poll!(pin!(stream.read(&mut buf))).is_pending());
+        time::advance(Duration::from_secs(5)).await;
+        stream.write_all(b"request").await.unwrap();
+        time::advance(Duration::from_secs(5)).await;
+        assert!(futures::poll!(pin!(stream.read(&mut buf))).is_pending());
+
+        server.write_all(b"response").await.unwrap();
+        assert_eq!(stream.read(&mut buf).await.unwrap(), 8);
     }
 
     #[tokio::test]
