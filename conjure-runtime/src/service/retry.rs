@@ -44,7 +44,8 @@ use witchcraft_log::info;
 /// request is considered idempotent. This is configured by the `Idempotency` enum.
 ///
 /// The layer retries up to a specified maximum number of times, applying exponential backoff with full jitter in
-/// between each attempt.
+/// between each attempt. Attempts that a reverse proxy reports in a `Proxy-Upstream-Request-Attempts` response header
+/// count toward that maximum.
 ///
 /// Due to https://github.com/rust-lang/rust/issues/71462, this layer also converts the Conjure `Body` into an
 /// `http_body::Body`, but this should be factored out to a separate layer when the compiler bug has been fixed.
@@ -270,7 +271,9 @@ where
         error: Error,
         retry_after: Option<Duration>,
     ) -> Result<(), Error> {
-        self.attempt += 1;
+        self.attempt = self
+            .attempt
+            .saturating_add(proxy_upstream_request_attempts(&error).max(1));
         if self.attempt > self.service.max_num_retries {
             info!("exceeded retry limits");
             return Err(error);
@@ -305,6 +308,19 @@ where
         time::sleep(backoff).await;
 
         Ok(())
+    }
+}
+
+fn proxy_upstream_request_attempts(error: &Error) -> u32 {
+    let cause = error.cause();
+    if let Some(e) = cause.downcast_ref::<ThrottledError>() {
+        e.proxy_upstream_request_attempts
+    } else if let Some(e) = cause.downcast_ref::<UnavailableError>() {
+        e.proxy_upstream_request_attempts
+    } else if let Some(e) = cause.downcast_ref::<RemoteError>() {
+        e.proxy_upstream_request_attempts
+    } else {
+        0
     }
 }
 
@@ -625,7 +641,9 @@ mod test {
                     assert_eq!(body.to_bytes(), "hello world");
 
                     match attempt {
-                        0 => Err(Error::internal_safe(UnavailableError(()))),
+                        0 => Err(Error::internal_safe(UnavailableError {
+                            proxy_upstream_request_attempts: 0,
+                        })),
                         1 => Ok(Response::new(())),
                         _ => panic!(),
                     }
@@ -658,7 +676,10 @@ mod test {
                     assert_eq!(body.to_bytes(), "hello world");
 
                     match attempt {
-                        0 => Err(Error::internal_safe(ThrottledError { retry_after: None })),
+                        0 => Err(Error::internal_safe(ThrottledError {
+                            retry_after: None,
+                            proxy_upstream_request_attempts: 0,
+                        })),
                         1 => Ok(Response::new(())),
                         _ => panic!(),
                     }
@@ -691,7 +712,9 @@ mod test {
                     assert_eq!(body.to_bytes(), "hello world");
 
                     match attempt {
-                        0 => Err(Error::throttle_safe(UnavailableError(()))),
+                        0 => Err(Error::throttle_safe(UnavailableError {
+                            proxy_upstream_request_attempts: 0,
+                        })),
                         1 => Ok(Response::new(())),
                         _ => panic!(),
                     }
@@ -724,7 +747,10 @@ mod test {
                     assert_eq!(body.to_bytes(), "hello world");
 
                     match attempt {
-                        0 => Err(Error::throttle_safe(ThrottledError { retry_after: None })),
+                        0 => Err(Error::throttle_safe(ThrottledError {
+                            retry_after: None,
+                            proxy_upstream_request_attempts: 0,
+                        })),
                         1 => Ok(Response::new(())),
                         _ => panic!(),
                     }
@@ -784,7 +810,9 @@ mod test {
                 let attempt = attempt.fetch_add(1, Ordering::SeqCst);
                 async move {
                     match attempt {
-                        0 => Err(Error::internal_safe(UnavailableError(()))),
+                        0 => Err(Error::internal_safe(UnavailableError {
+                            proxy_upstream_request_attempts: 0,
+                        })),
                         1 => Ok(Response::new(())),
                         _ => panic!(),
                     }
@@ -813,7 +841,9 @@ mod test {
                 let attempt = attempt.fetch_add(1, Ordering::SeqCst);
                 async move {
                     match attempt {
-                        0 => Err(Error::internal_safe(UnavailableError(()))),
+                        0 => Err(Error::internal_safe(UnavailableError {
+                            proxy_upstream_request_attempts: 0,
+                        })),
                         1 => {
                             let body = req.into_body().collect().await.unwrap();
                             assert_eq!(body.to_bytes(), "hello world");
@@ -851,7 +881,9 @@ mod test {
                     assert_eq!(body.to_bytes(), "hello world");
 
                     match attempt {
-                        0 | 1 => Err::<Response<()>, _>(Error::internal_safe(UnavailableError(()))),
+                        0 | 1 => Err::<Response<()>, _>(Error::internal_safe(UnavailableError {
+                            proxy_upstream_request_attempts: 0,
+                        })),
                         _ => panic!(),
                     }
                 }
