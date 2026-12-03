@@ -615,7 +615,8 @@ mod test {
         service.call(request).await.unwrap();
     }
 
-    // hyper-util reports a connect timeout as a connect error caused by an I/O timeout, as it does this resolver failure.
+    // hyper-util reports a connect timeout as a connect error caused by an I/O timeout, as it does this
+    // resolver failure.
     async fn connect_timeout() -> Error {
         use hyper_util::client::legacy::connect::HttpConnector;
         use hyper_util::client::legacy::Client;
