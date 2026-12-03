@@ -394,17 +394,23 @@ mod test {
         use crate::service::http_error::HttpErrorLayer;
         use crate::service::node::{NodeSelectorLayer, NodeUriLayer};
         use crate::service::ServiceBuilder;
-        use crate::{NodeSelectionStrategy, ServerQos};
+        use crate::NodeSelectionStrategy::{
+            Balanced, PinUntilError, PinUntilErrorWithoutReshuffle,
+        };
+        use crate::ServerQos;
         use http::header::LOCATION;
         use http_body::Frame;
         use http_body_util::{Empty, StreamBody};
         use std::convert::Infallible;
         use std::sync::Mutex;
 
-        for strategy in [
-            NodeSelectionStrategy::PinUntilError,
-            NodeSelectionStrategy::PinUntilErrorWithoutReshuffle,
-            NodeSelectionStrategy::Balanced,
+        for (strategy, due_to, retry_hint) in [
+            (PinUntilError, None, None),
+            (PinUntilErrorWithoutReshuffle, None, None),
+            (Balanced, None, None),
+            (PinUntilError, Some("custom"), None),
+            (PinUntilErrorWithoutReshuffle, Some("custom"), None),
+            (PinUntilError, Some("custom"), Some("do-not-retry")),
         ] {
             let builder = Builder::for_test()
                 .uri("https://a.example/api".parse().unwrap())
@@ -431,14 +437,22 @@ mod test {
                     let mut hosts = hosts.lock().unwrap();
                     hosts.push(host);
                     if hosts.len() == 1 {
+                        let mut redirect = Response::builder()
+                            .status(StatusCode::PERMANENT_REDIRECT)
+                            .header(LOCATION, "https://unconfigured.example/different");
+                        if let Some(reason) = due_to {
+                            redirect = redirect.header("Qos-Due-To", reason);
+                        }
+                        if let Some(hint) = retry_hint {
+                            return Ok(redirect
+                                .header("Qos-Retry-Hint", hint)
+                                .body(Empty::<Bytes>::new().boxed())
+                                .unwrap());
+                        }
                         let body = StreamBody::new(futures::stream::pending::<
                             Result<Frame<Bytes>, Infallible>,
                         >());
-                        Ok(Response::builder()
-                            .status(StatusCode::PERMANENT_REDIRECT)
-                            .header(LOCATION, "https://unconfigured.example/different")
-                            .body(body.boxed())
-                            .unwrap())
+                        Ok(redirect.body(body.boxed()).unwrap())
                     } else {
                         Ok(Response::new(Empty::<Bytes>::new().boxed()))
                     }
@@ -450,15 +464,25 @@ mod test {
                 )))
                 .unwrap();
             let start = time::Instant::now();
-            let response = tokio::time::timeout(Duration::from_secs(1), service.call(request))
+            let result = tokio::time::timeout(Duration::from_secs(1), service.call(request))
                 .await
-                .unwrap()
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(start.elapsed(), Duration::ZERO);
             let hosts = hosts.into_inner().unwrap();
+            if retry_hint == Some("do-not-retry") {
+                let error = result.unwrap_err();
+                let remote = error.cause().downcast_ref::<RemoteError>().unwrap();
+                assert_eq!(*remote.status(), StatusCode::PERMANENT_REDIRECT);
+                assert_eq!(hosts.len(), 1);
+                continue;
+            }
+            assert_eq!(result.unwrap().status(), StatusCode::OK);
             assert_eq!(hosts.len(), 2);
-            assert_ne!(hosts[0], hosts[1]);
+            if due_to == Some("custom") {
+                assert_eq!(hosts[0], hosts[1]);
+            } else {
+                assert_ne!(hosts[0], hosts[1]);
+            }
         }
     }
 

@@ -35,12 +35,15 @@ fn is_retry_other<B>(response: &Response<B>) -> bool {
 }
 
 pub(super) fn is_node_failure<B>(response: &Response<B>) -> bool {
+    // A custom RetryOther can be specific to a user or resource on an otherwise healthy node.
     response.status().is_server_error()
-        || (is_retry_other(response)
-            && !response
-                .headers()
-                .get("qos-due-to")
-                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"custom")))
+        || (is_retry_other(response) && !has_custom_qos_reason(response.headers()))
+}
+
+fn has_custom_qos_reason(headers: &HeaderMap) -> bool {
+    headers
+        .get("qos-due-to")
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"custom"))
 }
 
 /// A layer which maps raw HTTP responses into Conjure `Error`s.
