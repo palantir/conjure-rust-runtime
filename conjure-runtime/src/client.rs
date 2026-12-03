@@ -22,6 +22,7 @@ use crate::service::proxy::ProxyLayer;
 use crate::service::raw::{RawClient, RawResponseBody};
 use crate::service::response_body::ResponseBodyLayer;
 use crate::service::retry::RetryLayer;
+use crate::service::retry_advertisement::RetryAdvertisementLayer;
 use crate::service::root_span::RootSpanLayer;
 use crate::service::trace_propagation::TracePropagationLayer;
 use crate::service::user_agent::UserAgentLayer;
@@ -63,6 +64,7 @@ type BaseLayer = layers!(
     TracePropagationLayer,
     UserAgentLayer,
     ErrorParameterFormatLayer,
+    RetryAdvertisementLayer,
     GzipLayer,
     MapErrorLayer,
 );
@@ -93,6 +95,7 @@ impl ClientState {
             .layer(TracePropagationLayer)
             .layer(UserAgentLayer::new(builder))
             .layer(ErrorParameterFormatLayer::new(builder))
+            .layer(RetryAdvertisementLayer)
             .layer(GzipLayer)
             .layer(MapErrorLayer)
             .service(client);
