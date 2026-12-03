@@ -151,7 +151,7 @@
 //! retried a fixed number of times, with an exponentially growing backoff in between attempts. If a 429 response
 //! contains a `Retry-After` header, its backoff will be used rather than the default. IO errors also trigger a retry.
 //! Outside the browser, requests carry a `Client-Can-Retry: true` header so that reverse proxies can leave retries to
-//! the client.
+//! the client, even when the client is configured not to retry.
 //!
 //! A 503 response or IO error will also cause that host to be temporarily put on "cooldown" so it will not be used by
 //! other requests unless there is no other option.
