@@ -298,11 +298,11 @@ where
             }
         };
 
-        if !backoff.is_zero() {
-            let _span = zipkin::next_span()
-                .with_name("conjure-runtime: backoff-with-jitter")
-                .detach();
+        let _span = zipkin::next_span()
+            .with_name("conjure-runtime: backoff-with-jitter")
+            .detach();
 
+        if !backoff.is_zero() {
             time::sleep(backoff).await;
         }
 
