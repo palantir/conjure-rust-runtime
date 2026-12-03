@@ -41,8 +41,8 @@ use witchcraft_log::info;
 ///
 /// All requests that fail with a cause of `ThrottledError` or `UnavailableError` will be retried. Requests failing with
 /// a cause of `RawClientError` or `RemoteError` and a status code of `INTERNAL_SERVER_ERROR` will be retried if the
-/// request is considered idempotent. This is configured by the `Idempotency` enum. A native TCP connector timeout
-/// before sending the request can be retried for any method.
+/// request is considered idempotent. This is configured by the `Idempotency` enum. Native clients can retry any
+/// method if establishing the connection fails before sending the request.
 ///
 /// The layer retries up to a specified maximum number of times, applying exponential backoff with full jitter in
 /// between each attempt.
@@ -216,8 +216,8 @@ where
                     .cause()
                     .downcast_ref::<RawClientError>()
                     .is_some_and(|e| {
-                        // A streaming writer can propagate a connect timeout from a nested request.
-                        self.idempotent || (!body_started && e.is_connect_timeout())
+                        // A streaming writer can propagate a connection error from a nested request.
+                        self.idempotent || (!body_started && e.is_connect())
                     })
                 {
                     Ok(AttemptOutcome::Retry {
@@ -807,13 +807,14 @@ mod test {
     }
 
     #[tokio::test]
-    async fn post_retries_only_connector_timeouts() {
+    async fn post_retries_connect_errors_within_budget() {
         use std::io::ErrorKind::{ConnectionRefused, TimedOut};
 
         for (kind, retries, expected_attempts) in [
             (TimedOut, 1, 2),
-            (ConnectionRefused, 1, 1),
+            (ConnectionRefused, 1, 2),
             (TimedOut, 0, 1),
+            (ConnectionRefused, 0, 1),
         ] {
             let attempts = AtomicUsize::new(0);
             let service = RetryLayer::new(
@@ -876,7 +877,7 @@ mod test {
             .cause()
             .downcast_ref::<RawClientError>()
             .unwrap()
-            .is_connect_timeout());
+            .is_connect());
     }
 
     #[tokio::test]

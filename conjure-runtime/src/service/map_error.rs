@@ -21,26 +21,14 @@ pub struct RawClientError(pub Box<dyn error::Error + Sync + Send>);
 
 impl RawClientError {
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn is_connect_timeout(&self) -> bool {
-        use hyper_util::client::legacy::{connect::HttpConnector, Error};
-        use std::error::Error as _;
-        use std::io;
-
-        type ConnectError = <HttpConnector as tower_service::Service<http::Uri>>::Error;
-        let Some(error) = self.0.downcast_ref::<Error>() else {
-            return false;
-        };
-        error.is_connect()
-            && error
-                .source()
-                .and_then(|e| e.downcast_ref::<ConnectError>())
-                .and_then(|e| e.source())
-                .and_then(|e| e.downcast_ref::<io::Error>())
-                .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut)
+    pub fn is_connect(&self) -> bool {
+        self.0
+            .downcast_ref::<hyper_util::client::legacy::Error>()
+            .is_some_and(|e| e.is_connect())
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn is_connect_timeout(&self) -> bool {
+    pub fn is_connect(&self) -> bool {
         false
     }
 }

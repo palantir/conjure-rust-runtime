@@ -383,7 +383,7 @@ impl Builder<Complete> {
 
     /// Sets the client's behavior to determine if a request is idempotent or not.
     ///
-    /// Native connector timeouts before sending the request and retryable QoS responses are handled independently.
+    /// Native connection-establishment errors and retryable QoS responses are handled independently.
     ///
     /// Defaults to `Idempotency::ByMethod`.
     #[inline]

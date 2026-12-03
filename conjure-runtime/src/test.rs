@@ -317,7 +317,7 @@ async fn retry_after_overrides() {
 }
 
 #[tokio::test]
-async fn connect_error_doesnt_reset_body() {
+async fn post_retries_tls_connect_error_without_resetting_body() {
     struct TestBody(bool);
 
     impl AsyncWriteBody<BodyWriter> for TestBody {
@@ -344,6 +344,7 @@ async fn connect_error_doesnt_reset_body() {
         listener.accept().await.unwrap();
 
         server(listener, 1, |req| async move {
+            assert_eq!(req.method(), Method::POST);
             let body = req.into_body().collect().await.unwrap();
             assert_eq!(&*body.to_bytes(), b"hello world");
             Ok(Response::new(Empty::new().boxed()))
@@ -357,7 +358,7 @@ async fn connect_error_doesnt_reset_body() {
             .unwrap()
             .send(
                 req()
-                    .method(Method::PUT)
+                    .method(Method::POST)
                     .body(AsyncRequestBody::Streaming(BoxAsyncWriteBody::new(
                         TestBody(false),
                     )))
