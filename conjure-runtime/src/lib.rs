@@ -149,7 +149,8 @@
 //! Requests or 503 Service Unavailable status codes. Unlike other 4xx and 5xx status codes, these responses do *not*
 //! cause the request to fail. Instead, `conjure_runtime` will throttle itself and retry the request. Requests are
 //! retried a fixed number of times, with an exponentially growing backoff in between attempts. If a 429 response
-//! contains a `Retry-After` header, its backoff will be used rather than the default. IO errors also trigger a retry.
+//! contains a `Retry-After` header, its backoff will be used rather than the default. IO errors other than read and
+//! write timeouts also trigger a retry.
 //!
 //! A 503 response or IO error will also cause that host to be temporarily put on "cooldown" so it will not be used by
 //! other requests unless there is no other option.
