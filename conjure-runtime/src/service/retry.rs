@@ -11,9 +11,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-use crate::errors::{RemoteError, ThrottledError, UnavailableError};
+use crate::errors::{RemoteError, RetryOtherError, ThrottledError, UnavailableError};
 use crate::rt::time;
-use crate::service::http_error::is_retry_other;
 use crate::service::map_error::RawClientError;
 use crate::service::raw::{RawRequestBody, RequestBodyError};
 use crate::service::{Layer, Service};
@@ -45,7 +44,7 @@ use witchcraft_log::info;
 /// request is considered idempotent. This is configured by the `Idempotency` enum.
 ///
 /// The layer retries up to a specified maximum number of times, applying exponential backoff with full jitter in
-/// between each attempt.
+/// between each attempt. `RetryOtherError` requests an immediate retry for any method.
 ///
 /// Due to https://github.com/rust-lang/rust/issues/71462, this layer also converts the Conjure `Body` into an
 /// `http_body::Body`, but this should be factored out to a separate layer when the compiler bug has been fixed.
@@ -147,8 +146,20 @@ where
                 AttemptOutcome::Retry { error, retry_after } => (error, retry_after),
             };
 
-            self.prepare_for_retry(tracked.as_mut(), error, retry_after)
-                .await?;
+            if let Err(error) = self
+                .prepare_for_retry(tracked.as_mut(), error, retry_after)
+                .await
+            {
+                // A nested client can return this error from a streaming body writer. Only the
+                // client that received the 308 may act on its RetryOther signal.
+                if error.cause().is::<RetryOtherError>() {
+                    return Err(Error::internal_safe(RemoteError {
+                        status: StatusCode::PERMANENT_REDIRECT,
+                        error: None,
+                    }));
+                }
+                return Err(error);
+            }
         }
     }
 
@@ -183,13 +194,6 @@ where
         spans::add_request_tags(&mut span, &req);
 
         match HttpSpanFuture::new(self.send_raw(req), span).await {
-            Ok(response) if is_retry_other(&response) => Ok(AttemptOutcome::Retry {
-                error: Error::internal_safe(RemoteError {
-                    status: response.status(),
-                    error: None,
-                }),
-                retry_after: Some(Duration::ZERO),
-            }),
             Ok(response) => Ok(AttemptOutcome::Ok(response)),
             Err(error) => {
                 // we don't want to retry after propagated QoS errors
@@ -224,6 +228,11 @@ where
                         error,
                         retry_after: None,
                     })
+                } else if error.cause().is::<RetryOtherError>() {
+                    Ok(AttemptOutcome::Retry {
+                        error,
+                        retry_after: Some(Duration::ZERO),
+                    })
                 } else {
                     Err(error)
                 }
@@ -248,7 +257,7 @@ where
             (Ok(()), Err(e)) => Err(e),
             (Err(e), Ok(response)) => {
                 info!(
-                    "body write reported an error after receiving an HTTP response",
+                    "body write reported an error on a successful request",
                     error: e,
                 );
                 Ok(response)
@@ -498,6 +507,67 @@ mod test {
             );
             assert_eq!(attempts.load(Ordering::Relaxed), expected_attempts);
         }
+    }
+
+    #[tokio::test]
+    async fn retry_other_from_a_nested_request_does_not_replay_the_outer_post() {
+        use crate::service::http_error::HttpErrorLayer;
+        use http::header::LOCATION;
+        use http_body_util::Empty;
+
+        struct NestedRequest;
+
+        impl AsyncWriteBody<BodyWriter> for NestedRequest {
+            async fn write_body(
+                self: Pin<&mut Self>,
+                _: Pin<&mut BodyWriter>,
+            ) -> Result<(), Error> {
+                let builder = Builder::for_test().max_num_retries(0);
+                let service = RetryLayer::new(&builder).layer(HttpErrorLayer::new(&builder).layer(
+                    service::service_fn(|_| async {
+                        Ok(Response::builder()
+                            .status(StatusCode::PERMANENT_REDIRECT)
+                            .header(LOCATION, "/other")
+                            .body(Empty::<Bytes>::new())
+                            .unwrap())
+                    }),
+                ));
+                let request = Request::builder()
+                    .extension(endpoint())
+                    .body(AsyncRequestBody::Empty)
+                    .unwrap();
+                service.call(request).await.map(|_| ())
+            }
+
+            async fn reset(self: Pin<&mut Self>) -> bool {
+                panic!("the outer POST must not be replayed")
+            }
+        }
+
+        let service = RetryLayer::new(&Builder::for_test()).layer(service::service_fn(
+            |req: Request<RawRequestBody>| async {
+                req.into_body()
+                    .collect()
+                    .await
+                    .map_err(Error::internal_safe)?;
+                Ok(Response::new(()))
+            },
+        ));
+        let request = Request::post("/")
+            .extension(endpoint())
+            .body(AsyncRequestBody::Streaming(BoxAsyncWriteBody::new(
+                NestedRequest,
+            )))
+            .unwrap();
+        let error = service.call(request).await.unwrap_err();
+        assert_eq!(
+            *error
+                .cause()
+                .downcast_ref::<RemoteError>()
+                .unwrap()
+                .status(),
+            StatusCode::PERMANENT_REDIRECT
+        );
     }
 
     #[tokio::test]

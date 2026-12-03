@@ -11,7 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-use crate::errors::{RemoteError, ThrottledError, UnavailableError};
+use crate::errors::{RemoteError, RetryOtherError, ThrottledError, UnavailableError};
 use crate::service::{Layer, Service};
 use crate::{builder, Builder, ServerQos, ServiceError};
 use bytes::{BufMut, BytesMut};
@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use witchcraft_log::{debug, info};
 
-pub(super) fn is_retry_other<B>(response: &Response<B>) -> bool {
+fn is_retry_other<B>(response: &Response<B>) -> bool {
     response.status() == StatusCode::PERMANENT_REDIRECT
         && response.headers().contains_key(http::header::LOCATION)
 }
@@ -101,11 +101,13 @@ where
     async fn call(&self, req: Request<B1>) -> Result<Self::Response, Self::Error> {
         let response = self.inner.call(req).await?;
 
-        // Pass RetryOther through so the retry layer can drop the body without waiting for it.
-        if response.status().is_success()
-            || (is_retry_other(&response) && qos_retry_allowed(response.headers()))
-        {
+        if response.status().is_success() {
             return Ok(response);
+        }
+
+        // Classify RetryOther from its headers so the next attempt need not wait for the body.
+        if is_retry_other(&response) && qos_retry_allowed(response.headers()) {
+            return Err(Error::internal_safe(RetryOtherError));
         }
 
         match response.status() {
@@ -222,6 +224,21 @@ mod test {
     use conjure_serde::{json, smile};
     use http::header::CONTENT_TYPE;
     use http_body_util::{Empty, Full};
+
+    #[tokio::test]
+    async fn retry_other_returns_a_typed_error() {
+        let service =
+            HttpErrorLayer::new(&Builder::for_test()).layer(service::service_fn(|_| async {
+                Ok(Response::builder()
+                    .status(StatusCode::PERMANENT_REDIRECT)
+                    .header(http::header::LOCATION, "/other")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap())
+            }));
+
+        let error = service.call(Request::new(())).await.unwrap_err();
+        assert!(error.cause().is::<RetryOtherError>());
+    }
 
     #[tokio::test]
     async fn success_is_ok() {

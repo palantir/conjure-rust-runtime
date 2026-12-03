@@ -11,7 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-use crate::errors::{RemoteError, ThrottledError, UnavailableError};
+use crate::errors::{RemoteError, RetryOtherError, ThrottledError, UnavailableError};
 use conjure_error::Error;
 use conjure_http::client::Endpoint;
 use futures::ready;
@@ -82,6 +82,8 @@ where
                     Some(&StatusCode::TOO_MANY_REQUESTS)
                 } else if e.cause().is::<UnavailableError>() {
                     Some(&StatusCode::SERVICE_UNAVAILABLE)
+                } else if e.cause().is::<RetryOtherError>() {
+                    Some(&StatusCode::PERMANENT_REDIRECT)
                 } else if let Some(e) = e.cause().downcast_ref::<RemoteError>() {
                     Some(e.status())
                 } else {

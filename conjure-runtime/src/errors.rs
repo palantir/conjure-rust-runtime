@@ -80,3 +80,14 @@ impl fmt::Display for UnavailableError {
 }
 
 impl Error for UnavailableError {}
+
+#[derive(Debug)]
+pub(crate) struct RetryOtherError;
+
+impl fmt::Display for RetryOtherError {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.write_str("got a RetryOther response from the remote service")
+    }
+}
+
+impl Error for RetryOtherError {}
