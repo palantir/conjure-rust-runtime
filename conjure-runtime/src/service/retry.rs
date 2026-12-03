@@ -44,7 +44,7 @@ use witchcraft_log::info;
 /// request is considered idempotent. This is configured by the `Idempotency` enum.
 ///
 /// The layer retries up to a specified maximum number of times, applying exponential backoff with full jitter in
-/// between each attempt.
+/// between each attempt, except that a `RawClientError` on the first attempt is retried immediately.
 ///
 /// Due to https://github.com/rust-lang/rust/issues/71462, this layer also converts the Conjure `Body` into an
 /// `http_body::Body`, but this should be factored out to a separate layer when the compiler bug has been fixed.
@@ -204,7 +204,7 @@ where
                 } else if self.idempotent && error.cause().is::<RawClientError>() {
                     Ok(AttemptOutcome::Retry {
                         error,
-                        retry_after: None,
+                        retry_after: (self.attempt == 0).then_some(Duration::ZERO),
                     })
                 } else if self.idempotent
                     && error
@@ -298,11 +298,13 @@ where
             }
         };
 
-        let _span = zipkin::next_span()
-            .with_name("conjure-runtime: backoff-with-jitter")
-            .detach();
+        if !backoff.is_zero() {
+            let _span = zipkin::next_span()
+                .with_name("conjure-runtime: backoff-with-jitter")
+                .detach();
 
-        time::sleep(backoff).await;
+            time::sleep(backoff).await;
+        }
 
         Ok(())
     }
@@ -605,6 +607,42 @@ mod test {
             .body(AsyncRequestBody::Streaming(BoxAsyncWriteBody::new(
                 RetryingBody::new(1),
             )))
+            .unwrap();
+        service.call(request).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_first_raw_client_error_immediately() {
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+
+        let service = RetryLayer::new(
+            &Builder::for_test().backoff_slot_size(Duration::from_secs(60)),
+        )
+        .layer(service::service_fn({
+            let attempt = AtomicUsize::new(0);
+            move |_: Request<RawRequestBody>| {
+                let attempt = attempt.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    match attempt {
+                        0 => Err(Error::internal_safe(RawClientError("blammo".into()))),
+                        1 => {
+                            assert_eq!(start.elapsed(), Duration::ZERO);
+                            Err(Error::internal_safe(RawClientError("blammo".into())))
+                        }
+                        2 => {
+                            assert!(start.elapsed() > Duration::ZERO);
+                            Ok(Response::new(()))
+                        }
+                        _ => panic!(),
+                    }
+                }
+            }
+        }));
+
+        let request = Request::builder()
+            .extension(endpoint())
+            .body(AsyncRequestBody::Empty)
             .unwrap();
         service.call(request).await.unwrap();
     }
