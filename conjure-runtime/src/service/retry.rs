@@ -31,6 +31,7 @@ use futures::future;
 use http::request::Parts;
 use http::{Request, Response, StatusCode};
 use rand::RngExt;
+use std::borrow::Borrow;
 use std::error;
 use std::future::Future;
 use std::pin::Pin;
@@ -142,9 +143,7 @@ where
             };
 
             let attempt_req = self.clone_request(&parts, body);
-            let result = self.send_attempt(attempt_req).await;
-            let body_started = tracked.as_ref().is_some_and(|t| t.needs_reset);
-            let (error, retry_after) = match self.attempt_outcome(result, body_started)? {
+            let (error, retry_after) = match self.send_attempt(attempt_req).await? {
                 AttemptOutcome::Ok(response) => return Ok(response),
                 AttemptOutcome::Retry { error, retry_after } => (error, retry_after),
             };
@@ -177,24 +176,17 @@ where
     async fn send_attempt(
         &mut self,
         req: Request<AsyncRequestBody<'_, BodyWriter>>,
-    ) -> Result<S::Response, Error> {
+    ) -> Result<AttemptOutcome<S::Response>, Error> {
         let mut span = zipkin::next_span()
             .with_name("conjure-runtime: attempt")
             .with_tag("failures", &self.attempt.to_string())
             .detach();
         spans::add_request_tags(&mut span, &req);
 
-        HttpSpanFuture::new(self.send_raw(req), span).await
-    }
-
-    fn attempt_outcome(
-        &self,
-        result: Result<S::Response, Error>,
-        body_started: bool,
-    ) -> Result<AttemptOutcome<S::Response>, Error> {
-        match result {
+        match HttpSpanFuture::new(self.send_raw(req), span).await {
             Ok(response) => Ok(AttemptOutcome::Ok(response)),
-            Err(error) => {
+            Err(AttemptError::Body(error)) => Err(error),
+            Err(AttemptError::Service(error)) => {
                 // we don't want to retry after propagated QoS errors
                 match error.kind() {
                     ErrorKind::Service(_) => {}
@@ -215,10 +207,7 @@ where
                 } else if error
                     .cause()
                     .downcast_ref::<RawClientError>()
-                    .is_some_and(|e| {
-                        // A streaming writer can propagate a connection error from a nested request.
-                        self.idempotent || (!body_started && e.is_connect())
-                    })
+                    .is_some_and(|e| self.idempotent || e.is_connect())
                 {
                     Ok(AttemptOutcome::Retry {
                         error,
@@ -245,7 +234,7 @@ where
     async fn send_raw(
         &mut self,
         req: Request<AsyncRequestBody<'_, BodyWriter>>,
-    ) -> Result<S::Response, Error> {
+    ) -> Result<S::Response, AttemptError> {
         let (parts, body) = req.into_parts();
         let (body, writer) = RawRequestBody::new(body);
         let req = Request::from_parts(parts, body);
@@ -255,7 +244,7 @@ where
 
         match (body_result, response_result) {
             (Ok(()), Ok(response)) => Ok(response),
-            (Ok(()), Err(e)) => Err(e),
+            (Ok(()), Err(e)) => Err(AttemptError::Service(e)),
             (Err(e), Ok(response)) => {
                 info!(
                     "body write reported an error on a successful request",
@@ -269,15 +258,15 @@ where
 
     // An error in the body write will cause an error on the hyper side, and vice versa. To pick the right one, we see
     // if the hyper error was due to the body write aborting or not.
-    fn deconflict_errors(&self, body_error: Error, hyper_error: Error) -> Error {
+    fn deconflict_errors(&self, body_error: Error, hyper_error: Error) -> AttemptError {
         let mut cause: &(dyn error::Error + 'static) = hyper_error.cause();
         loop {
             if cause.is::<RequestBodyError>() {
-                return body_error;
+                return AttemptError::Body(body_error);
             }
             cause = match cause.source() {
                 Some(cause) => cause,
-                None => return hyper_error,
+                None => return AttemptError::Service(hyper_error),
             };
         }
     }
@@ -363,6 +352,19 @@ impl AsyncWriteBody<BodyWriter> for ResetTrackingBodyWriter<'_, '_, '_> {
     }
 }
 
+enum AttemptError {
+    Body(Error),
+    Service(Error),
+}
+
+impl Borrow<Error> for AttemptError {
+    fn borrow(&self) -> &Error {
+        match self {
+            Self::Body(error) | Self::Service(error) => error,
+        }
+    }
+}
+
 enum AttemptOutcome<R> {
     Ok(R),
     Retry {
@@ -379,7 +381,13 @@ mod test {
     use crate::BodyWriter;
     use bytes::Bytes;
     use http::Method;
-    use http_body_util::BodyExt;
+    use http_body_util::{BodyExt, Empty as EmptyBody};
+    use hyper_util::client::legacy::{connect::HttpConnector, Client};
+    use hyper_util::rt::TokioExecutor;
+    use std::io;
+    use std::io::ErrorKind::{ConnectionRefused, TimedOut};
+    use std::iter::Empty;
+    use std::net::SocketAddr;
     use std::pin::pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::AsyncWriteExt;
@@ -523,16 +531,16 @@ mod test {
         ) -> Result<(), Error> {
             w.write_all(b"hello ").await.unwrap();
             w.flush().await.unwrap();
-            Err(Error::internal_safe("uh oh"))
+            Err(Error::internal_safe(UnavailableError(())))
         }
 
         async fn reset(self: Pin<&mut Self>) -> bool {
-            false
+            panic!("an error from the streaming writer must not replay the request")
         }
     }
 
     #[tokio::test]
-    async fn streamed_body_error() {
+    async fn streamed_body_qos_error_is_returned_to_the_caller() {
         let service = RetryLayer::new(&Builder::for_test()).layer(service::service_fn(
             |req: Request<RawRequestBody>| async move {
                 req.into_body()
@@ -552,7 +560,7 @@ mod test {
             .unwrap();
         let err = service.call(request).await.err().unwrap();
 
-        assert_eq!(err.cause().to_string(), "uh oh");
+        assert!(err.cause().is::<UnavailableError>());
     }
 
     struct RetryingBody {
@@ -789,16 +797,13 @@ mod test {
         assert_eq!(err.cause().to_string(), "blammo");
     }
 
-    async fn connector_error(kind: std::io::ErrorKind) -> Error {
-        use hyper_util::client::legacy::{connect::HttpConnector, Client};
-        use hyper_util::rt::TokioExecutor;
-
+    async fn connector_error(kind: io::ErrorKind) -> Error {
         // Inject the I/O failure before opening a socket, preserving Hyper's real connector error chain.
         let resolver = tower_util::service_fn(move |_| {
-            future::err::<std::iter::Empty<std::net::SocketAddr>, _>(std::io::Error::from(kind))
+            future::err::<Empty<SocketAddr>, _>(io::Error::from(kind))
         });
         let client = Client::builder(TokioExecutor::new())
-            .build::<_, http_body_util::Empty<Bytes>>(HttpConnector::new_with_resolver(resolver));
+            .build::<_, EmptyBody<Bytes>>(HttpConnector::new_with_resolver(resolver));
         let error = client
             .get("http://service.test/".parse().unwrap())
             .await
@@ -808,8 +813,6 @@ mod test {
 
     #[tokio::test]
     async fn post_retries_connect_errors_within_budget() {
-        use std::io::ErrorKind::{ConnectionRefused, TimedOut};
-
         for (kind, retries, expected_attempts) in [
             (TimedOut, 1, 2),
             (ConnectionRefused, 1, 2),
@@ -846,7 +849,7 @@ mod test {
 
     impl AsyncWriteBody<BodyWriter> for NestedConnectTimeout {
         async fn write_body(self: Pin<&mut Self>, _: Pin<&mut BodyWriter>) -> Result<(), Error> {
-            Err(connector_error(std::io::ErrorKind::TimedOut).await)
+            Err(connector_error(TimedOut).await)
         }
 
         async fn reset(self: Pin<&mut Self>) -> bool {
