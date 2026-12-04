@@ -17,6 +17,7 @@ use conjure_http::client::Endpoint;
 use futures::ready;
 use http::{Request, Response, StatusCode};
 use pin_project::pin_project;
+use std::borrow::Borrow;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -50,9 +51,10 @@ impl<F> HttpSpanFuture<F> {
     }
 }
 
-impl<F, B> Future for HttpSpanFuture<F>
+impl<F, B, E> Future for HttpSpanFuture<F>
 where
-    F: Future<Output = Result<Response<B>, Error>>,
+    F: Future<Output = Result<Response<B>, E>>,
+    E: Borrow<Error>,
 {
     type Output = F::Output;
 
@@ -75,6 +77,7 @@ where
                 span.tag("http.status_code", response.status().as_str());
             }
             Err(e) => {
+                let e = e.borrow();
                 span.tag("outcome", "failure");
 
                 #[allow(clippy::manual_map)] // cleaner as-is

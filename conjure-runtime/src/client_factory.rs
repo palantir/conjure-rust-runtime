@@ -196,7 +196,7 @@ impl ClientFactory {
 
     /// Sets clients' behavior to determine if a request is idempotent or not.
     ///
-    /// Only idempotent requests will be retried.
+    /// Native connection-establishment errors and retryable QoS responses are handled independently.
     ///
     /// Defaults to `Idempotency::ByMethod`.
     #[inline]
