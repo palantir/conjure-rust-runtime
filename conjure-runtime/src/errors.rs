@@ -59,6 +59,7 @@ impl RemoteError {
 #[derive(Debug)]
 pub struct ThrottledError {
     pub(crate) retry_after: Option<Duration>,
+    pub(crate) retryable: bool,
 }
 
 impl fmt::Display for ThrottledError {
@@ -71,7 +72,9 @@ impl Error for ThrottledError {}
 
 /// A 503 error received from a remote service.
 #[derive(Debug)]
-pub struct UnavailableError(pub(crate) ());
+pub struct UnavailableError {
+    pub(crate) retryable: bool,
+}
 
 impl fmt::Display for UnavailableError {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
