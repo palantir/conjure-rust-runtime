@@ -204,7 +204,7 @@ where
                 } else if self.idempotent && error.cause().is::<RawClientError>() {
                     Ok(AttemptOutcome::Retry {
                         error,
-                        retry_after: (self.attempt == 0).then_some(Duration::ZERO),
+                        retry_after: None,
                     })
                 } else if self.idempotent
                     && error
@@ -286,6 +286,7 @@ where
 
         let backoff = match retry_after {
             Some(backoff) => backoff,
+            None if self.attempt == 1 && error.cause().is::<RawClientError>() => Duration::ZERO,
             None => {
                 let scale = 1 << (self.attempt - 1);
                 let max = self.service.backoff_slot_size * scale;
