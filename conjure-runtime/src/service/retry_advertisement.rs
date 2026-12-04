@@ -21,8 +21,8 @@ pub const CLIENT_CAN_RETRY: HeaderName = HeaderName::from_static("client-can-ret
 
 /// A layer which injects a `Client-Can-Retry: true` header into requests that do not already contain the header.
 ///
-/// The header is not added in the browser, where a cross-origin request with it would need a CORS preflight that
-/// allows it.
+/// The JavaScript transport omits the header, since a cross-origin browser request with it would need a CORS preflight
+/// that allows it.
 pub struct RetryAdvertisementLayer;
 
 impl<S> Layer<S> for RetryAdvertisementLayer {
