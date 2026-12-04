@@ -90,7 +90,7 @@ impl LimitedNode {
         node
     }
 
-    pub async fn acquire<B>(&self, request: &Request<B>) -> AcquiredNode {
+    pub async fn acquire<B>(&self, request: &Request<B>) -> Result<AcquiredNode, Error> {
         let endpoint = request
             .extensions()
             .get::<Endpoint>()
@@ -98,16 +98,16 @@ impl LimitedNode {
 
         let permit = match &self.limiter {
             Some(limiter) => {
-                let permit = limiter.acquire(request.method(), endpoint.path()).await;
+                let permit = limiter.acquire(request.method(), endpoint.path()).await?;
                 Some(permit)
             }
             None => None,
         };
 
-        AcquiredNode {
+        Ok(AcquiredNode {
             node: self.node.clone(),
             permit,
-        }
+        })
     }
 
     pub async fn wrap<S, B1, B2>(
@@ -123,7 +123,7 @@ impl LimitedNode {
             let span = zipkin::next_span()
                 .with_name("conjure-runtime: acquire-permit")
                 .with_tag("node", &self.node.idx.to_string());
-            let permit = span.detach().bind(self.acquire(&request)).await;
+            let permit = span.detach().bind(self.acquire(&request)).await?;
             permit.wrap(inner, request).await
         } else {
             AcquiredNode {
