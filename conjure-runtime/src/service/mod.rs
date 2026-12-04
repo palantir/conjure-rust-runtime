@@ -23,6 +23,7 @@ pub mod proxy;
 pub mod raw;
 pub mod response_body;
 pub mod retry;
+pub mod retry_advertisement;
 pub mod root_span;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod timeout;
