@@ -148,8 +148,8 @@
 //! The client treats certain HTTP errors specially. Servers can advertise an overloaded state via the 429 Too Many
 //! Requests or 503 Service Unavailable status codes. By default, `conjure_runtime` retries these requests unless the
 //! response includes `Qos-Retry-Hint: do-not-retry`, in which case it returns the error to the caller. Requests are
-//! retried a fixed number of times, with an exponentially growing backoff in between attempts. If a 429 response
-//! contains a `Retry-After` header, its backoff will be used rather than the default. IO errors also trigger a retry.
+//! retried a fixed number of times, with an exponentially growing backoff in between attempts. As in [`dialogue`], a
+//! 429 response's `Retry-After` header doesn't change the backoff. IO errors also trigger a retry.
 //!
 //! A 503 response or IO error will also cause that host to be temporarily put on "cooldown" so it will not be used by
 //! other requests unless there is no other option.

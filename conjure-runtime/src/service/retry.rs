@@ -141,13 +141,12 @@ where
             };
 
             let attempt_req = self.clone_request(&parts, body);
-            let (error, retry_after) = match self.send_attempt(attempt_req).await? {
+            let error = match self.send_attempt(attempt_req).await? {
                 AttemptOutcome::Ok(response) => return Ok(response),
-                AttemptOutcome::Retry { error, retry_after } => (error, retry_after),
+                AttemptOutcome::Retry(error) => error,
             };
 
-            self.prepare_for_retry(tracked.as_mut(), error, retry_after)
-                .await?;
+            self.prepare_for_retry(tracked.as_mut(), error).await?;
         }
     }
 
@@ -191,39 +190,27 @@ where
                 }
 
                 #[allow(clippy::if_same_then_else)] // conditionals get too crazy if combined
-                if let Some(throttled) = error
+                if error
                     .cause()
                     .downcast_ref::<ThrottledError>()
-                    .filter(|e| e.retryable)
+                    .is_some_and(|e| e.retryable)
                 {
-                    Ok(AttemptOutcome::Retry {
-                        retry_after: throttled.retry_after,
-                        error,
-                    })
+                    Ok(AttemptOutcome::Retry(error))
                 } else if error
                     .cause()
                     .downcast_ref::<UnavailableError>()
                     .is_some_and(|e| e.retryable)
                 {
-                    Ok(AttemptOutcome::Retry {
-                        error,
-                        retry_after: None,
-                    })
+                    Ok(AttemptOutcome::Retry(error))
                 } else if self.idempotent && error.cause().is::<RawClientError>() {
-                    Ok(AttemptOutcome::Retry {
-                        error,
-                        retry_after: None,
-                    })
+                    Ok(AttemptOutcome::Retry(error))
                 } else if self.idempotent
                     && error
                         .cause()
                         .downcast_ref::<RemoteError>()
                         .is_some_and(|e| *e.status() == StatusCode::INTERNAL_SERVER_ERROR)
                 {
-                    Ok(AttemptOutcome::Retry {
-                        error,
-                        retry_after: None,
-                    })
+                    Ok(AttemptOutcome::Retry(error))
                 } else {
                     Err(error)
                 }
@@ -276,7 +263,6 @@ where
         &mut self,
         body: Option<&mut ResetTracker<'_, '_>>,
         error: Error,
-        retry_after: Option<Duration>,
     ) -> Result<(), Error> {
         self.attempt += 1;
         if self.attempt > self.service.max_num_retries {
@@ -292,18 +278,13 @@ where
             }
         }
 
-        let backoff = match retry_after {
-            Some(backoff) => backoff,
-            None => {
-                let scale = 1 << (self.attempt - 1);
-                let max = self.service.backoff_slot_size * scale;
-                // gen_range panics when min == max
-                if max == Duration::from_secs(0) {
-                    Duration::from_secs(0)
-                } else {
-                    rand::rng().random_range(Duration::from_secs(0)..max)
-                }
-            }
+        let scale = 1 << (self.attempt - 1);
+        let max = self.service.backoff_slot_size * scale;
+        // gen_range panics when min == max
+        let backoff = if max == Duration::from_secs(0) {
+            Duration::from_secs(0)
+        } else {
+            rand::rng().random_range(Duration::from_secs(0)..max)
         };
 
         let _span = zipkin::next_span()
@@ -355,10 +336,7 @@ impl AsyncWriteBody<BodyWriter> for ResetTrackingBodyWriter<'_, '_, '_> {
 
 enum AttemptOutcome<R> {
     Ok(R),
-    Retry {
-        error: Error,
-        retry_after: Option<Duration>,
-    },
+    Retry(Error),
 }
 
 #[cfg(test)]
@@ -666,10 +644,7 @@ mod test {
                     assert_eq!(body.to_bytes(), "hello world");
 
                     match attempt {
-                        0 => Err(Error::internal_safe(ThrottledError {
-                            retry_after: None,
-                            retryable: true,
-                        })),
+                        0 => Err(Error::internal_safe(ThrottledError { retryable: true })),
                         1 => Ok(Response::new(())),
                         _ => panic!(),
                     }
@@ -735,10 +710,7 @@ mod test {
                     assert_eq!(body.to_bytes(), "hello world");
 
                     match attempt {
-                        0 => Err(Error::throttle_safe(ThrottledError {
-                            retry_after: None,
-                            retryable: true,
-                        })),
+                        0 => Err(Error::throttle_safe(ThrottledError { retryable: true })),
                         1 => Ok(Response::new(())),
                         _ => panic!(),
                     }
