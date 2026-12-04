@@ -146,8 +146,8 @@
 //! ## Quality of Service: Retry, Failover, Throttling, and Backpressure
 //!
 //! The client treats certain HTTP errors specially. Servers can advertise an overloaded state via the 429 Too Many
-//! Requests or 503 Service Unavailable status codes. Unlike other 4xx and 5xx status codes, these responses do *not*
-//! cause the request to fail. Instead, `conjure_runtime` will throttle itself and retry the request. Requests are
+//! Requests or 503 Service Unavailable status codes. By default, `conjure_runtime` retries these requests unless the
+//! response includes `Qos-Retry-Hint: do-not-retry`, in which case it returns the error to the caller. Requests are
 //! retried a fixed number of times, with an exponentially growing backoff in between attempts. If a 429 response
 //! contains a `Retry-After` header, its backoff will be used rather than the default. IO errors also trigger a retry.
 //! If a reverse proxy reports in a `Proxy-Upstream-Request-Attempts` response header that it already made several

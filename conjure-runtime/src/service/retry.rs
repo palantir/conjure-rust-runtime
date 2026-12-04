@@ -39,7 +39,7 @@ use witchcraft_log::info;
 
 /// A layer which retries failed requests in certain cases.
 ///
-/// All requests that fail with a cause of `ThrottledError` or `UnavailableError` will be retried. Requests failing with
+/// Requests that fail with a retryable cause of `ThrottledError` or `UnavailableError` will be retried. Requests failing with
 /// a cause of `RawClientError` or `RemoteError` and a status code of `INTERNAL_SERVER_ERROR` will be retried if the
 /// request is considered idempotent. This is configured by the `Idempotency` enum.
 ///
@@ -192,12 +192,20 @@ where
                 }
 
                 #[allow(clippy::if_same_then_else)] // conditionals get too crazy if combined
-                if let Some(throttled) = error.cause().downcast_ref::<ThrottledError>() {
+                if let Some(throttled) = error
+                    .cause()
+                    .downcast_ref::<ThrottledError>()
+                    .filter(|e| e.retryable)
+                {
                     Ok(AttemptOutcome::Retry {
                         retry_after: throttled.retry_after,
                         error,
                     })
-                } else if error.cause().is::<UnavailableError>() {
+                } else if error
+                    .cause()
+                    .downcast_ref::<UnavailableError>()
+                    .is_some_and(|e| e.retryable)
+                {
                     Ok(AttemptOutcome::Retry {
                         error,
                         retry_after: None,
@@ -642,6 +650,7 @@ mod test {
 
                     match attempt {
                         0 => Err(Error::internal_safe(UnavailableError {
+                            retryable: true,
                             proxy_upstream_request_attempts: 0,
                         })),
                         1 => Ok(Response::new(())),
@@ -678,6 +687,7 @@ mod test {
                     match attempt {
                         0 => Err(Error::internal_safe(ThrottledError {
                             retry_after: None,
+                            retryable: true,
                             proxy_upstream_request_attempts: 0,
                         })),
                         1 => Ok(Response::new(())),
@@ -713,6 +723,7 @@ mod test {
 
                     match attempt {
                         0 => Err(Error::throttle_safe(UnavailableError {
+                            retryable: true,
                             proxy_upstream_request_attempts: 0,
                         })),
                         1 => Ok(Response::new(())),
@@ -749,6 +760,7 @@ mod test {
                     match attempt {
                         0 => Err(Error::throttle_safe(ThrottledError {
                             retry_after: None,
+                            retryable: true,
                             proxy_upstream_request_attempts: 0,
                         })),
                         1 => Ok(Response::new(())),
@@ -811,6 +823,7 @@ mod test {
                 async move {
                     match attempt {
                         0 => Err(Error::internal_safe(UnavailableError {
+                            retryable: true,
                             proxy_upstream_request_attempts: 0,
                         })),
                         1 => Ok(Response::new(())),
@@ -842,6 +855,7 @@ mod test {
                 async move {
                     match attempt {
                         0 => Err(Error::internal_safe(UnavailableError {
+                            retryable: true,
                             proxy_upstream_request_attempts: 0,
                         })),
                         1 => {
@@ -882,6 +896,7 @@ mod test {
 
                     match attempt {
                         0 | 1 => Err::<Response<()>, _>(Error::internal_safe(UnavailableError {
+                            retryable: true,
                             proxy_upstream_request_attempts: 0,
                         })),
                         _ => panic!(),

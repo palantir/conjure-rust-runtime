@@ -60,6 +60,7 @@ impl RemoteError {
 #[derive(Debug)]
 pub struct ThrottledError {
     pub(crate) retry_after: Option<Duration>,
+    pub(crate) retryable: bool,
     pub(crate) proxy_upstream_request_attempts: u32,
 }
 
@@ -74,6 +75,7 @@ impl Error for ThrottledError {}
 /// A 503 error received from a remote service.
 #[derive(Debug)]
 pub struct UnavailableError {
+    pub(crate) retryable: bool,
     pub(crate) proxy_upstream_request_attempts: u32,
 }
 
