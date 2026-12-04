@@ -11,6 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+use crate::service::http_error::is_custom_qos;
 use crate::service::node::selector::balanced::reservoir::CoarseExponentialDecayReservoir;
 use crate::service::node::{AcquiredNode, LimitedNode};
 use crate::service::{Layer, Service};
@@ -253,6 +254,7 @@ where
         let result = tracked.wrap(&self.inner, req).await;
 
         match &result {
+            Ok(response) if is_custom_qos(response) => {}
             Ok(response) if response.status().is_server_error() => {
                 node.recent_failures.update(FAILURE_WEIGHT);
             }
@@ -437,6 +439,24 @@ mod test {
         expected.insert("http://b/".to_string(), 100);
 
         assert_eq!(expected, nodes);
+    }
+
+    #[tokio::test]
+    async fn custom_qos_doesnt_move_the_needle() {
+        let service = BalancedNodeSelectorLayer::new(vec![LimitedNode::test("http://a/")]).layer(
+            service::service_fn(|_: Request<()>| async {
+                Ok::<_, Error>(
+                    Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .header("Qos-Due-To", "CUSTOM")
+                        .body(())
+                        .unwrap(),
+                )
+            }),
+        );
+
+        service.call(request()).await.unwrap();
+        assert_eq!(service.state.nodes[0].score().score, 0);
     }
 
     #[tokio::test]

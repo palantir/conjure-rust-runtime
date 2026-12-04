@@ -200,6 +200,18 @@ fn qos_retry_allowed(headers: &HeaderMap) -> bool {
         .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"do-not-retry"))
 }
 
+/// Servers mark a QoS response as `custom` when it reflects a limit on the request, such as a per-user rate limit,
+/// rather than on the node or endpoint.
+pub(super) fn is_custom_qos<B>(response: &Response<B>) -> bool {
+    matches!(
+        response.status(),
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    ) && response
+        .headers()
+        .get("qos-due-to")
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"custom"))
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
