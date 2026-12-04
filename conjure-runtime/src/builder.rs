@@ -112,7 +112,7 @@ impl Builder<UserAgentStage> {
                 uris: vec![],
                 security: SecurityConfig::builder().build(),
                 proxy: ProxyConfig::Direct,
-                connect_timeout: Duration::from_secs(10),
+                connect_timeout: Duration::from_secs(5),
                 read_timeout: Duration::from_secs(5 * 60),
                 write_timeout: Duration::from_secs(5 * 60),
                 backoff_slot_size: Duration::from_millis(250),
@@ -256,7 +256,7 @@ impl Builder<Complete> {
 
     /// Sets the connect timeout.
     ///
-    /// Defaults to 10 seconds.
+    /// Defaults to 5 seconds.
     #[inline]
     pub fn connect_timeout(mut self, connect_timeout: Duration) -> Self {
         self.0.cached.connect_timeout = connect_timeout;
