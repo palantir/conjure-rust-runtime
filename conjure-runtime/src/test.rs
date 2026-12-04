@@ -249,7 +249,7 @@ async fn no_retry_after_404() {
 }
 
 #[tokio::test]
-async fn retry_after_overrides() {
+async fn retry_after_is_ignored() {
     let first = AtomicBool::new(true);
     test(
         STOCK_CONFIG,
@@ -260,7 +260,7 @@ async fn retry_after_overrides() {
                 if inner_first {
                     Ok(Response::builder()
                         .status(StatusCode::TOO_MANY_REQUESTS)
-                        .header(RETRY_AFTER, "1")
+                        .header(RETRY_AFTER, "60")
                         .body(Empty::new().boxed())
                         .unwrap())
                 } else {
@@ -277,7 +277,7 @@ async fn retry_after_overrides() {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
-            assert!(time.elapsed() >= Duration::from_secs(1));
+            assert!(time.elapsed() < Duration::from_secs(60));
         },
     )
     .await;
