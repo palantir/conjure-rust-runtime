@@ -27,6 +27,7 @@ use conjure_http::client::{
     BoxLocalAsyncWriteBody as BoxAsyncWriteBody, LocalAsyncRequestBody as AsyncRequestBody,
     LocalAsyncWriteBody as AsyncWriteBody,
 };
+use conjure_object::log_safety::AssertLogSafe;
 use futures::future;
 use http::request::Parts;
 use http::{Request, Response, StatusCode};
@@ -36,6 +37,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 use witchcraft_log::info;
+
+pub(super) const RETRIES_EXHAUSTED: &str = "Dialogue-Retries-Exhausted";
 
 /// A layer which retries failed requests in certain cases.
 ///
@@ -281,6 +284,11 @@ where
         self.attempt += 1;
         if self.attempt > self.service.max_num_retries {
             info!("exceeded retry limits");
+            let error = if self.service.max_num_retries > 0 {
+                error.with_safe_param(RETRIES_EXHAUSTED, AssertLogSafe("true"))
+            } else {
+                error
+            };
             return Err(error);
         }
 
@@ -684,6 +692,33 @@ mod test {
             )))
             .unwrap();
         service.call(request).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exhausted_retries_are_marked() {
+        for (max_num_retries, marked) in [(0, false), (1, true)] {
+            let service = RetryLayer::new(
+                &Builder::for_test()
+                    .max_num_retries(max_num_retries)
+                    .backoff_slot_size(Duration::from_secs(0)),
+            )
+            .layer(service::service_fn(|_: Request<RawRequestBody>| async {
+                Err::<Response<()>, _>(Error::internal_safe(UnavailableError { retryable: true }))
+            }));
+
+            let request = Request::builder()
+                .extension(endpoint())
+                .body(AsyncRequestBody::Empty)
+                .unwrap();
+            let error = service.call(request).await.err().unwrap();
+            assert_eq!(
+                error
+                    .safe_params()
+                    .iter()
+                    .any(|(key, _)| key == RETRIES_EXHAUSTED),
+                marked
+            );
+        }
     }
 
     #[tokio::test]
