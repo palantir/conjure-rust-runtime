@@ -41,7 +41,8 @@ use witchcraft_log::info;
 ///
 /// All requests that fail with a cause of `ThrottledError` or `UnavailableError` will be retried. Requests failing with
 /// a cause of `RawClientError` or `RemoteError` and a status code of `INTERNAL_SERVER_ERROR` will be retried if the
-/// request is considered idempotent. This is configured by the `Idempotency` enum.
+/// request is considered idempotent. This is configured by the `Idempotency` enum. A `RawClientError` caused by a read
+/// or write timeout after the connection is established is never retried.
 ///
 /// The layer retries up to a specified maximum number of times, applying exponential backoff with full jitter in
 /// between each attempt.
@@ -201,7 +202,12 @@ where
                         error,
                         retry_after: None,
                     })
-                } else if self.idempotent && error.cause().is::<RawClientError>() {
+                } else if self.idempotent
+                    && error
+                        .cause()
+                        .downcast_ref::<RawClientError>()
+                        .is_some_and(|e| !e.timed_out_after_connecting())
+                {
                     Ok(AttemptOutcome::Retry {
                         error,
                         retry_after: None,
@@ -605,6 +611,54 @@ mod test {
             .body(AsyncRequestBody::Streaming(BoxAsyncWriteBody::new(
                 RetryingBody::new(1),
             )))
+            .unwrap();
+        service.call(request).await.unwrap();
+    }
+
+    // hyper-util reports a connect timeout as a connect error caused by an I/O timeout, as it does this
+    // resolver failure.
+    async fn connect_timeout() -> Error {
+        use hyper_util::client::legacy::connect::HttpConnector;
+        use hyper_util::client::legacy::Client;
+        use hyper_util::rt::TokioExecutor;
+        use std::io;
+        use std::net::SocketAddr;
+
+        let resolver = tower_util::service_fn(|_| {
+            future::err::<std::iter::Empty<SocketAddr>, _>(io::Error::from(io::ErrorKind::TimedOut))
+        });
+        let error = Client::builder(TokioExecutor::new())
+            .build::<_, http_body_util::Empty<Bytes>>(HttpConnector::new_with_resolver(resolver))
+            .get("http://service.test/".parse().unwrap())
+            .await
+            .unwrap_err();
+        Error::internal_safe(RawClientError(Box::new(error)))
+    }
+
+    #[tokio::test]
+    async fn retry_after_connect_timeout() {
+        let service = RetryLayer::new(
+            &Builder::for_test()
+                .max_num_retries(1)
+                .backoff_slot_size(Duration::from_secs(0)),
+        )
+        .layer(service::service_fn({
+            let attempt = AtomicUsize::new(0);
+            move |_: Request<RawRequestBody>| {
+                let attempt = attempt.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    match attempt {
+                        0 => Err(connect_timeout().await),
+                        1 => Ok(Response::new(())),
+                        _ => panic!(),
+                    }
+                }
+            }
+        }));
+
+        let request = Request::builder()
+            .extension(endpoint())
+            .body(AsyncRequestBody::Empty)
             .unwrap();
         service.call(request).await.unwrap();
     }

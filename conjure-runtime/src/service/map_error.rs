@@ -15,6 +15,8 @@ use crate::service::{Layer, Service};
 use conjure_error::Error;
 use std::error;
 use std::fmt;
+use std::io;
+use std::iter;
 
 #[derive(Debug)]
 pub struct RawClientError(pub Box<dyn error::Error + Sync + Send>);
@@ -28,6 +30,26 @@ impl fmt::Display for RawClientError {
 impl error::Error for RawClientError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         Some(&*self.0)
+    }
+}
+
+impl RawClientError {
+    pub fn timed_out_after_connecting(&self) -> bool {
+        // A connect timeout is a connect error, which stays retryable.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self
+            .0
+            .downcast_ref::<hyper_util::client::legacy::Error>()
+            .is_some_and(|e| e.is_connect())
+        {
+            return false;
+        }
+
+        iter::successors(Some(&*self.0 as &(dyn error::Error + 'static)), |e| {
+            e.source()
+        })
+        .filter_map(|e| e.downcast_ref::<io::Error>())
+        .any(|e| e.kind() == io::ErrorKind::TimedOut)
     }
 }
 
