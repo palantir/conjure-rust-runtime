@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 use crate::rt::time::Instant;
-use crate::service::http_error::is_node_failure;
+use crate::service::http_error::{is_custom_qos, is_retry_other};
 use crate::service::node::LimitedNode;
 use crate::service::{Layer, Service};
 use arc_swap::ArcSwap;
@@ -169,8 +169,7 @@ where
     }
 }
 
-/// A node selector layer which pins to a host until a request either fails with a 5xx error or IO error, after which
-/// it rotates to the next.
+/// A node selector layer which rotates the pin on a 5xx, an IO error, or a non-custom RetryOther.
 pub struct PinUntilErrorNodeSelectorLayer<T> {
     nodes: T,
 }
@@ -217,7 +216,10 @@ where
         let result = node.wrap(&self.inner, req).await;
 
         let increment_host = match &result {
-            Ok(response) => is_node_failure(response),
+            Ok(response) => {
+                response.status().is_server_error()
+                    || (is_retry_other(response) && !is_custom_qos(response))
+            }
             Err(_) => true,
         };
 
@@ -385,6 +387,42 @@ mod test {
 
         service.call(request()).await.err().unwrap();
         service.call(request()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn qos_responses_only_rotate_the_pin_for_5xx_or_non_custom_retry_other() {
+        for (status, location, custom, expected_pin) in [
+            (StatusCode::PERMANENT_REDIRECT, false, false, 0),
+            (StatusCode::PERMANENT_REDIRECT, true, false, 1),
+            (StatusCode::PERMANENT_REDIRECT, true, true, 0),
+            (StatusCode::TOO_MANY_REQUESTS, false, false, 0),
+            (StatusCode::TOO_MANY_REQUESTS, false, true, 0),
+            (StatusCode::SERVICE_UNAVAILABLE, false, false, 1),
+            (StatusCode::SERVICE_UNAVAILABLE, false, true, 1),
+        ] {
+            let service = PinUntilErrorNodeSelectorLayer::new(TestNodes {
+                nodes: vec![
+                    LimitedNode::test("http://a/"),
+                    LimitedNode::test("http://b/"),
+                ],
+            })
+            .layer(service::service_fn(|_| async {
+                let mut response = Response::builder().status(status);
+                if location {
+                    response = response.header(http::header::LOCATION, "/other");
+                }
+                if custom {
+                    response = response.header("Qos-Due-To", "Custom");
+                }
+                Ok::<_, Error>(response.body(()).unwrap())
+            }));
+            service.call(request()).await.unwrap();
+            assert_eq!(
+                service.current_pin.load(Ordering::SeqCst),
+                expected_pin,
+                "{status} custom={custom}"
+            );
+        }
     }
 
     #[tokio::test]
