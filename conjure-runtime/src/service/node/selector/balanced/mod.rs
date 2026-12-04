@@ -50,7 +50,7 @@ impl TrackedNode {
     fn acquire<'a, 'b, 'c, B>(
         &'a self,
         request: &'b Request<B>,
-    ) -> AcquiringNode<'a, impl Future<Output = AcquiredNode> + 'c>
+    ) -> AcquiringNode<'a, impl Future<Output = Result<AcquiredNode, Error>> + 'c>
     where
         'a: 'c,
         'b: 'c,
@@ -149,7 +149,10 @@ impl<S, T> BalancedNodeSelectorService<S, T>
 where
     T: Entropy,
 {
-    async fn acquire<'a, B1>(&'a self, req: &Request<B1>) -> (&'a TrackedNode, AcquiredNode) {
+    async fn acquire<'a, B1>(
+        &'a self,
+        req: &Request<B1>,
+    ) -> Result<(&'a TrackedNode, AcquiredNode), Error> {
         // Dialogue skips nodes that have significantly worse scores than previous ones on each
         // attempt, but to do that here we'd need a way to notify tasks on score changes. Rather
         // than adding the complexity of implementing that, we just perform the filtering once. This
@@ -205,9 +208,9 @@ struct Acquire<'a, F> {
 
 impl<'a, F> Future for Acquire<'a, F>
 where
-    F: Future<Output = AcquiredNode>,
+    F: Future<Output = Result<AcquiredNode, Error>>,
 {
-    type Output = (&'a TrackedNode, AcquiredNode);
+    type Output = Result<(&'a TrackedNode, AcquiredNode), Error>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // even though we've filtered above in acquire, we still want to poll the nodes in order of
@@ -224,7 +227,7 @@ where
 
         for snapshot in snapshots {
             if let Poll::Ready(acquired) = snapshot.node.acquire.as_mut().poll(cx) {
-                return Poll::Ready((snapshot.node.node, acquired));
+                return Poll::Ready(acquired.map(|acquired| (snapshot.node.node, acquired)));
             }
         }
 
@@ -245,7 +248,7 @@ where
             .with_name("conjure-runtime: balanced-node-selection")
             .detach()
             .bind(self.acquire(&req))
-            .await;
+            .await?;
 
         node.in_flight.fetch_add(1, Ordering::SeqCst);
         let _guard = InFlightGuard { node };
