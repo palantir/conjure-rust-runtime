@@ -11,6 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+use crate::service::http_error::is_custom_qos;
 use crate::service::map_error::RawClientError;
 use crate::service::node::limiter::deficit_semaphore::{self, DeficitSemaphore};
 use crate::util::atomic_f64::AtomicF64;
@@ -113,6 +114,7 @@ impl Behavior for HostLevel {
     fn on_success<B>(response: &Response<B>) -> Mode {
         match response.status() {
             StatusCode::INTERNAL_SERVER_ERROR | StatusCode::TOO_MANY_REQUESTS => Mode::Ignore,
+            _ if is_custom_qos(response) => Mode::Ignore,
             code if code.is_server_error() => Mode::Dropped,
             _ => Mode::Success,
         }
@@ -132,7 +134,8 @@ pub enum EndpointLevel {}
 impl Behavior for EndpointLevel {
     fn on_success<B>(response: &Response<B>) -> Mode {
         match response.status() {
-            StatusCode::INTERNAL_SERVER_ERROR | StatusCode::TOO_MANY_REQUESTS => Mode::Dropped,
+            StatusCode::INTERNAL_SERVER_ERROR => Mode::Dropped,
+            StatusCode::TOO_MANY_REQUESTS if !is_custom_qos(response) => Mode::Dropped,
             code if code.is_server_error() => Mode::Ignore,
             _ => Mode::Success,
         }
@@ -200,6 +203,26 @@ mod test {
 
     fn host_limiter() -> Arc<CiadConcurrencyLimiter<HostLevel>> {
         CiadConcurrencyLimiter::new()
+    }
+
+    #[test]
+    fn custom_qos_does_not_reduce_limits() {
+        let response = |status| {
+            Response::builder()
+                .status(status)
+                .header("Qos-Due-To", "custom")
+                .body(())
+                .unwrap()
+        };
+
+        assert_eq!(
+            HostLevel::on_success(&response(StatusCode::SERVICE_UNAVAILABLE)),
+            Mode::Ignore
+        );
+        assert_eq!(
+            EndpointLevel::on_success(&response(StatusCode::TOO_MANY_REQUESTS)),
+            Mode::Success
+        );
     }
 
     #[tokio::test]

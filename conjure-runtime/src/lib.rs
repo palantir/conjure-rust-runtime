@@ -152,7 +152,9 @@
 //! contains a `Retry-After` header, its backoff will be used rather than the default. IO errors also trigger a retry.
 //!
 //! A 503 response or IO error will also cause that host to be temporarily put on "cooldown" so it will not be used by
-//! other requests unless there is no other option.
+//! other requests unless there is no other option. Servers send a `Qos-Due-To: custom` header on 429 and 503 responses
+//! caused by limits specific to the request, such as a per-user rate limit, and those responses neither put the host on
+//! cooldown nor reduce the client's concurrency limits.
 //!
 //! Only some requests can be retried. By default, `conjure_runtime` will only retry requests with HTTP methods
 //! identified as idempotent - `GET`, `PUT`, `DELETE`, `HEAD`, `TRACE`, and `OPTIONS`. Non-idempotent requests cannot be
