@@ -377,6 +377,7 @@ enum AttemptOutcome<R> {
 mod test {
     use super::*;
     use crate::service;
+    use crate::service::http_error::HttpErrorLayer;
     use crate::service::raw::RawRequestBodyInner;
     use crate::BodyWriter;
     use bytes::Bytes;
@@ -531,7 +532,14 @@ mod test {
         ) -> Result<(), Error> {
             w.write_all(b"hello ").await.unwrap();
             w.flush().await.unwrap();
-            Err(Error::internal_safe(UnavailableError(())))
+            let service =
+                HttpErrorLayer::new(&Builder::for_test()).layer(service::service_fn(|_| async {
+                    Ok(Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .body(String::new())
+                        .unwrap())
+                }));
+            service.call(Request::new(())).await.map(|_| ())
         }
 
         async fn reset(self: Pin<&mut Self>) -> bool {
