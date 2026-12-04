@@ -11,6 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+use crate::service::http_error::{is_custom_qos, is_retry_other};
 use crate::service::node::selector::balanced::reservoir::CoarseExponentialDecayReservoir;
 use crate::service::node::{AcquiredNode, LimitedNode};
 use crate::service::{Layer, Service};
@@ -253,7 +254,8 @@ where
         let result = tracked.wrap(&self.inner, req).await;
 
         match &result {
-            Ok(response) if response.status().is_server_error() => {
+            Ok(response) if is_custom_qos(response) => {}
+            Ok(response) if response.status().is_server_error() || is_retry_other(response) => {
                 node.recent_failures.update(FAILURE_WEIGHT);
             }
             Ok(response) if response.status().is_client_error() => {
@@ -383,6 +385,56 @@ mod test {
         expected.insert("http://b/".to_string(), 100);
 
         assert_eq!(expected, nodes);
+    }
+
+    #[tokio::test]
+    async fn custom_qos_does_not_penalize_the_node() {
+        for (status, location, custom, weight) in [
+            (StatusCode::PERMANENT_REDIRECT, true, false, FAILURE_WEIGHT),
+            (StatusCode::PERMANENT_REDIRECT, true, true, 0.),
+            (StatusCode::PERMANENT_REDIRECT, false, false, 0.),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                false,
+                false,
+                FAILURE_WEIGHT / 100.,
+            ),
+            (StatusCode::TOO_MANY_REQUESTS, false, true, 0.),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                false,
+                false,
+                FAILURE_WEIGHT,
+            ),
+            (StatusCode::SERVICE_UNAVAILABLE, false, true, 0.),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                false,
+                true,
+                FAILURE_WEIGHT,
+            ),
+        ] {
+            let service = BalancedNodeSelectorLayer::with_entropy(
+                vec![LimitedNode::test("http://a/")],
+                TestEntropy::new(),
+            )
+            .layer(service::service_fn(|_| async {
+                let mut response = Response::builder().status(status);
+                if location {
+                    response = response.header(http::header::LOCATION, "/other");
+                }
+                if custom {
+                    response = response.header("Qos-Due-To", "Custom");
+                }
+                Ok::<_, Error>(response.body(()).unwrap())
+            }));
+            service.call(request()).await.unwrap();
+            assert_eq!(
+                service.state.nodes[0].recent_failures.get(),
+                weight,
+                "{status} custom={custom}"
+            );
+        }
     }
 
     #[tokio::test]

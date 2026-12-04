@@ -23,7 +23,13 @@ use std::time::Duration;
 #[derive(Debug)]
 pub struct RemoteError {
     pub(crate) status: StatusCode,
-    pub(crate) error: Option<SerializableError>,
+    pub(crate) kind: RemoteErrorKind,
+}
+
+#[derive(Debug)]
+pub(crate) enum RemoteErrorKind {
+    Response(Option<SerializableError>),
+    RetryOther,
 }
 
 impl fmt::Display for RemoteError {
@@ -51,7 +57,10 @@ impl RemoteError {
 
     /// Returns the serialized Conjure error information in the response, if available.
     pub fn error(&self) -> Option<&SerializableError> {
-        self.error.as_ref()
+        match &self.kind {
+            RemoteErrorKind::Response(error) => error.as_ref(),
+            RemoteErrorKind::RetryOther => None,
+        }
     }
 }
 

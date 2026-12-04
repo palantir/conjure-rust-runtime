@@ -11,7 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-use crate::errors::{RemoteError, ThrottledError, UnavailableError};
+use crate::errors::{RemoteError, RemoteErrorKind, ThrottledError, UnavailableError};
 use crate::rt::time;
 use crate::service::map_error::RawClientError;
 use crate::service::raw::{RawRequestBody, RequestBodyError};
@@ -31,6 +31,7 @@ use futures::future;
 use http::request::Parts;
 use http::{Request, Response, StatusCode};
 use rand::RngExt;
+use std::borrow::Borrow;
 use std::error;
 use std::future::Future;
 use std::pin::Pin;
@@ -44,7 +45,7 @@ use witchcraft_log::info;
 /// request is considered idempotent. This is configured by the `Idempotency` enum.
 ///
 /// The layer retries up to a specified maximum number of times, applying exponential backoff with full jitter in
-/// between each attempt.
+/// between each attempt. A RetryOther response requests an immediate retry for any method.
 ///
 /// Due to https://github.com/rust-lang/rust/issues/71462, this layer also converts the Conjure `Body` into an
 /// `http_body::Body`, but this should be factored out to a separate layer when the compiler bug has been fixed.
@@ -183,7 +184,8 @@ where
 
         match HttpSpanFuture::new(self.send_raw(req), span).await {
             Ok(response) => Ok(AttemptOutcome::Ok(response)),
-            Err(error) => {
+            Err(AttemptError::Body(error)) => Err(error),
+            Err(AttemptError::Service(error)) => {
                 // we don't want to retry after propagated QoS errors
                 match error.kind() {
                     ErrorKind::Service(_) => {}
@@ -214,16 +216,17 @@ where
                         error,
                         retry_after: None,
                     })
-                } else if self.idempotent
-                    && error
-                        .cause()
-                        .downcast_ref::<RemoteError>()
-                        .is_some_and(|e| *e.status() == StatusCode::INTERNAL_SERVER_ERROR)
-                {
-                    Ok(AttemptOutcome::Retry {
-                        error,
-                        retry_after: None,
-                    })
+                } else if let Some(remote) = error.cause().downcast_ref::<RemoteError>() {
+                    let retry_after = match remote.kind {
+                        RemoteErrorKind::RetryOther => Some(Duration::ZERO),
+                        _ if self.idempotent
+                            && *remote.status() == StatusCode::INTERNAL_SERVER_ERROR =>
+                        {
+                            None
+                        }
+                        _ => return Err(error),
+                    };
+                    Ok(AttemptOutcome::Retry { error, retry_after })
                 } else {
                     Err(error)
                 }
@@ -235,7 +238,7 @@ where
     async fn send_raw(
         &mut self,
         req: Request<AsyncRequestBody<'_, BodyWriter>>,
-    ) -> Result<S::Response, Error> {
+    ) -> Result<S::Response, AttemptError> {
         let (parts, body) = req.into_parts();
         let (body, writer) = RawRequestBody::new(body);
         let req = Request::from_parts(parts, body);
@@ -245,7 +248,7 @@ where
 
         match (body_result, response_result) {
             (Ok(()), Ok(response)) => Ok(response),
-            (Ok(()), Err(e)) => Err(e),
+            (Ok(()), Err(e)) => Err(AttemptError::Service(e)),
             (Err(e), Ok(response)) => {
                 info!(
                     "body write reported an error on a successful request",
@@ -259,15 +262,15 @@ where
 
     // An error in the body write will cause an error on the hyper side, and vice versa. To pick the right one, we see
     // if the hyper error was due to the body write aborting or not.
-    fn deconflict_errors(&self, body_error: Error, hyper_error: Error) -> Error {
+    fn deconflict_errors(&self, body_error: Error, hyper_error: Error) -> AttemptError {
         let mut cause: &(dyn error::Error + 'static) = hyper_error.cause();
         loop {
             if cause.is::<RequestBodyError>() {
-                return body_error;
+                return AttemptError::Body(body_error);
             }
             cause = match cause.source() {
                 Some(cause) => cause,
-                None => return hyper_error,
+                None => return AttemptError::Service(hyper_error),
             };
         }
     }
@@ -310,7 +313,9 @@ where
             .with_name("conjure-runtime: backoff-with-jitter")
             .detach();
 
-        time::sleep(backoff).await;
+        if !backoff.is_zero() {
+            time::sleep(backoff).await;
+        }
 
         Ok(())
     }
@@ -353,6 +358,19 @@ impl AsyncWriteBody<BodyWriter> for ResetTrackingBodyWriter<'_, '_, '_> {
     }
 }
 
+enum AttemptError {
+    Body(Error),
+    Service(Error),
+}
+
+impl Borrow<Error> for AttemptError {
+    fn borrow(&self) -> &Error {
+        match self {
+            Self::Body(error) | Self::Service(error) => error,
+        }
+    }
+}
+
 enum AttemptOutcome<R> {
     Ok(R),
     Retry {
@@ -365,6 +383,7 @@ enum AttemptOutcome<R> {
 mod test {
     use super::*;
     use crate::service;
+    use crate::service::http_error::HttpErrorLayer;
     use crate::service::raw::RawRequestBodyInner;
     use crate::BodyWriter;
     use bytes::Bytes;
@@ -376,6 +395,208 @@ mod test {
 
     fn endpoint() -> Endpoint {
         Endpoint::new("service", None, "name", "path")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_other_replays_post_on_a_configured_node() {
+        use crate::service::node::{NodeSelectorLayer, NodeUriLayer};
+        use crate::service::ServiceBuilder;
+        use crate::NodeSelectionStrategy::{
+            Balanced, PinUntilError, PinUntilErrorWithoutReshuffle,
+        };
+        use crate::ServerQos;
+        use http::header::LOCATION;
+        use http_body::Frame;
+        use http_body_util::{Empty, StreamBody};
+        use std::convert::Infallible;
+        use std::sync::Mutex;
+
+        for (strategy, due_to, retry_hint) in [
+            (PinUntilError, None, None),
+            (PinUntilErrorWithoutReshuffle, None, None),
+            (Balanced, None, None),
+            (PinUntilError, Some("custom"), None),
+            (PinUntilErrorWithoutReshuffle, Some("custom"), None),
+            (PinUntilError, Some("custom"), Some("do-not-retry")),
+        ] {
+            let builder = Builder::for_test()
+                .uri("https://a.example/api".parse().unwrap())
+                .uri("https://b.example/api".parse().unwrap())
+                .node_selection_strategy(strategy)
+                .server_qos(ServerQos::Propagate429And503ToCaller)
+                .max_num_retries(1);
+            let hosts = Mutex::new(Vec::new());
+            let service = ServiceBuilder::new()
+                .layer(RetryLayer::new(&builder))
+                .layer(HttpErrorLayer::new(&builder))
+                .layer(NodeSelectorLayer::new(&builder))
+                .layer(NodeUriLayer)
+                .service(service::service_fn(|req: Request<RawRequestBody>| async {
+                    assert_eq!(req.method(), Method::POST);
+                    assert_eq!(req.uri().path_and_query().unwrap(), "/api/foo?q=1");
+                    let host = req.uri().host().unwrap().to_owned();
+                    assert!(matches!(host.as_str(), "a.example" | "b.example"));
+                    assert_eq!(
+                        req.into_body().collect().await.unwrap().to_bytes(),
+                        "hello world"
+                    );
+
+                    let mut hosts = hosts.lock().unwrap();
+                    hosts.push(host);
+                    if hosts.len() == 1 {
+                        let mut redirect = Response::builder()
+                            .status(StatusCode::PERMANENT_REDIRECT)
+                            .header(LOCATION, "https://unconfigured.example/different");
+                        if let Some(reason) = due_to {
+                            redirect = redirect.header("Qos-Due-To", reason);
+                        }
+                        if let Some(hint) = retry_hint {
+                            return Ok(redirect
+                                .header("Qos-Retry-Hint", hint)
+                                .body(Empty::<Bytes>::new().boxed())
+                                .unwrap());
+                        }
+                        let body = StreamBody::new(futures::stream::pending::<
+                            Result<Frame<Bytes>, Infallible>,
+                        >());
+                        Ok(redirect.body(body.boxed()).unwrap())
+                    } else {
+                        Ok(Response::new(Empty::<Bytes>::new().boxed()))
+                    }
+                }));
+            let request = Request::post("/foo?q=1")
+                .extension(endpoint())
+                .body(AsyncRequestBody::Streaming(BoxAsyncWriteBody::new(
+                    RetryingBody::new(1),
+                )))
+                .unwrap();
+            let start = time::Instant::now();
+            let result = tokio::time::timeout(Duration::from_secs(1), service.call(request))
+                .await
+                .unwrap();
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            let hosts = hosts.into_inner().unwrap();
+            if retry_hint == Some("do-not-retry") {
+                let error = result.unwrap_err();
+                let remote = error.cause().downcast_ref::<RemoteError>().unwrap();
+                assert_eq!(*remote.status(), StatusCode::PERMANENT_REDIRECT);
+                assert_eq!(hosts.len(), 1);
+                continue;
+            }
+            assert_eq!(result.unwrap().status(), StatusCode::OK);
+            assert_eq!(hosts.len(), 2);
+            if due_to == Some("custom") {
+                assert_eq!(hosts[0], hosts[1]);
+            } else {
+                assert_ne!(hosts[0], hosts[1]);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_other_stops_at_the_budget_or_when_replay_is_disallowed() {
+        use http::header::LOCATION;
+        use http_body_util::Empty;
+
+        for (location, veto, replayable, expected_attempts) in [
+            (true, false, true, 3),
+            (false, false, true, 1),
+            (true, true, true, 1),
+            (true, false, false, 1),
+        ] {
+            let attempts = AtomicUsize::new(0);
+            let builder = Builder::for_test().max_num_retries(2);
+            let service = RetryLayer::new(&builder).layer(HttpErrorLayer::new(&builder).layer(
+                service::service_fn(|req: Request<RawRequestBody>| async {
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                    req.into_body().collect().await.unwrap();
+                    let mut response = Response::builder().status(StatusCode::PERMANENT_REDIRECT);
+                    if location {
+                        response = response.header(LOCATION, "/other");
+                    }
+                    if veto {
+                        response = response.header("Qos-Retry-Hint", "do-not-retry");
+                    }
+                    Ok(response.body(Empty::<Bytes>::new()).unwrap())
+                }),
+            ));
+            let body = if replayable {
+                AsyncRequestBody::Empty
+            } else {
+                AsyncRequestBody::Streaming(BoxAsyncWriteBody::new(StreamedBody))
+            };
+            let request = Request::post("/").extension(endpoint()).body(body).unwrap();
+            let error = service.call(request).await.unwrap_err();
+            assert_eq!(
+                *error
+                    .cause()
+                    .downcast_ref::<RemoteError>()
+                    .unwrap()
+                    .status(),
+                StatusCode::PERMANENT_REDIRECT
+            );
+            assert_eq!(attempts.load(Ordering::Relaxed), expected_attempts);
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_other_from_a_nested_request_does_not_replay_the_outer_post() {
+        use http::header::LOCATION;
+        use http_body_util::Empty;
+
+        struct NestedRequest;
+
+        impl AsyncWriteBody<BodyWriter> for NestedRequest {
+            async fn write_body(
+                self: Pin<&mut Self>,
+                _: Pin<&mut BodyWriter>,
+            ) -> Result<(), Error> {
+                let builder = Builder::for_test().max_num_retries(0);
+                let service = RetryLayer::new(&builder).layer(HttpErrorLayer::new(&builder).layer(
+                    service::service_fn(|_| async {
+                        Ok(Response::builder()
+                            .status(StatusCode::PERMANENT_REDIRECT)
+                            .header(LOCATION, "/other")
+                            .body(Empty::<Bytes>::new())
+                            .unwrap())
+                    }),
+                ));
+                let request = Request::builder()
+                    .extension(endpoint())
+                    .body(AsyncRequestBody::Empty)
+                    .unwrap();
+                service.call(request).await.map(|_| ())
+            }
+
+            async fn reset(self: Pin<&mut Self>) -> bool {
+                panic!("the outer POST must not be replayed")
+            }
+        }
+
+        let service = RetryLayer::new(&Builder::for_test()).layer(service::service_fn(
+            |req: Request<RawRequestBody>| async {
+                req.into_body()
+                    .collect()
+                    .await
+                    .map_err(Error::internal_safe)?;
+                Ok(Response::new(()))
+            },
+        ));
+        let request = Request::post("/")
+            .extension(endpoint())
+            .body(AsyncRequestBody::Streaming(BoxAsyncWriteBody::new(
+                NestedRequest,
+            )))
+            .unwrap();
+        let error = service.call(request).await.unwrap_err();
+        assert_eq!(
+            *error
+                .cause()
+                .downcast_ref::<RemoteError>()
+                .unwrap()
+                .status(),
+            StatusCode::PERMANENT_REDIRECT
+        );
     }
 
     #[tokio::test]
@@ -513,16 +734,23 @@ mod test {
         ) -> Result<(), Error> {
             w.write_all(b"hello ").await.unwrap();
             w.flush().await.unwrap();
-            Err(Error::internal_safe("uh oh"))
+            let service =
+                HttpErrorLayer::new(&Builder::for_test()).layer(service::service_fn(|_| async {
+                    Ok(Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .body(String::new())
+                        .unwrap())
+                }));
+            service.call(Request::new(())).await.map(|_| ())
         }
 
         async fn reset(self: Pin<&mut Self>) -> bool {
-            false
+            panic!("an error from the streaming writer must not replay the request")
         }
     }
 
     #[tokio::test]
-    async fn streamed_body_error() {
+    async fn streamed_body_qos_error_is_returned_to_the_caller() {
         let service = RetryLayer::new(&Builder::for_test()).layer(service::service_fn(
             |req: Request<RawRequestBody>| async move {
                 req.into_body()
@@ -542,7 +770,7 @@ mod test {
             .unwrap();
         let err = service.call(request).await.err().unwrap();
 
-        assert_eq!(err.cause().to_string(), "uh oh");
+        assert!(err.cause().is::<UnavailableError>());
     }
 
     struct RetryingBody {

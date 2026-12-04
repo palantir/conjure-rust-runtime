@@ -11,7 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-use crate::errors::{RemoteError, ThrottledError, UnavailableError};
+use crate::errors::{RemoteError, RemoteErrorKind, ThrottledError, UnavailableError};
 use crate::service::{Layer, Service};
 use crate::{builder, Builder, ServerQos, ServiceError};
 use bytes::{BufMut, BytesMut};
@@ -28,6 +28,23 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use witchcraft_log::{debug, info};
+
+pub(super) fn is_retry_other<B>(response: &Response<B>) -> bool {
+    response.status() == StatusCode::PERMANENT_REDIRECT
+        && response.headers().contains_key(http::header::LOCATION)
+}
+
+pub(super) fn is_custom_qos<B>(response: &Response<B>) -> bool {
+    // A custom QoS response can be specific to a user or resource on an otherwise healthy node.
+    (matches!(
+        response.status(),
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    ) || is_retry_other(response))
+        && response
+            .headers()
+            .get("qos-due-to")
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"custom"))
+}
 
 /// A layer which maps raw HTTP responses into Conjure `Error`s.
 ///
@@ -89,6 +106,14 @@ where
 
         if response.status().is_success() {
             return Ok(response);
+        }
+
+        // Classify RetryOther from its headers so the next attempt need not wait for the body.
+        if is_retry_other(&response) && qos_retry_allowed(response.headers()) {
+            return Err(Error::internal_safe(RemoteError {
+                status: response.status(),
+                kind: RemoteErrorKind::RetryOther,
+            }));
         }
 
         match response.status() {
@@ -168,11 +193,11 @@ where
 
                 let error = RemoteError {
                     status: parts.status,
-                    error,
+                    kind: RemoteErrorKind::Response(error),
                 };
-                let log_body = error.error.is_none();
+                let log_body = error.error().is_none();
 
-                let mut error = match (&error.error, self.service_error) {
+                let mut error = match (error.error(), self.service_error) {
                     (Some(e), ServiceError::PropagateToCaller) => {
                         let e = e.clone();
                         Error::propagated_service_safe(error, e)
@@ -210,6 +235,22 @@ mod test {
     use conjure_serde::{json, smile};
     use http::header::CONTENT_TYPE;
     use http_body_util::{Empty, Full};
+
+    #[tokio::test]
+    async fn retry_other_returns_a_typed_error() {
+        let service =
+            HttpErrorLayer::new(&Builder::for_test()).layer(service::service_fn(|_| async {
+                Ok(Response::builder()
+                    .status(StatusCode::PERMANENT_REDIRECT)
+                    .header(http::header::LOCATION, "/other")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap())
+            }));
+
+        let error = service.call(Request::new(())).await.unwrap_err();
+        let remote = error.cause().downcast_ref::<RemoteError>().unwrap();
+        assert!(matches!(remote.kind, RemoteErrorKind::RetryOther));
+    }
 
     #[tokio::test]
     async fn success_is_ok() {
