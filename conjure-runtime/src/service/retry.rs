@@ -375,6 +375,7 @@ enum AttemptOutcome<R> {
 mod test {
     use super::*;
     use crate::service;
+    use crate::service::http_error::HttpErrorLayer;
     use crate::service::raw::RawRequestBodyInner;
     use crate::BodyWriter;
     use bytes::Bytes;
@@ -390,7 +391,6 @@ mod test {
 
     #[tokio::test(start_paused = true)]
     async fn retry_other_replays_post_on_a_configured_node() {
-        use crate::service::http_error::HttpErrorLayer;
         use crate::service::node::{NodeSelectorLayer, NodeUriLayer};
         use crate::service::ServiceBuilder;
         use crate::NodeSelectionStrategy::{
@@ -487,7 +487,6 @@ mod test {
 
     #[tokio::test(start_paused = true)]
     async fn retry_other_stops_at_the_budget_or_when_replay_is_disallowed() {
-        use crate::service::http_error::HttpErrorLayer;
         use http::header::LOCATION;
         use http_body_util::Empty;
 
@@ -534,7 +533,6 @@ mod test {
 
     #[tokio::test]
     async fn retry_other_from_a_nested_request_does_not_replay_the_outer_post() {
-        use crate::service::http_error::HttpErrorLayer;
         use http::header::LOCATION;
         use http_body_util::Empty;
 
@@ -728,7 +726,14 @@ mod test {
         ) -> Result<(), Error> {
             w.write_all(b"hello ").await.unwrap();
             w.flush().await.unwrap();
-            Err(Error::internal_safe(UnavailableError(())))
+            let service =
+                HttpErrorLayer::new(&Builder::for_test()).layer(service::service_fn(|_| async {
+                    Ok(Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .body(String::new())
+                        .unwrap())
+                }));
+            service.call(Request::new(())).await.map(|_| ())
         }
 
         async fn reset(self: Pin<&mut Self>) -> bool {
