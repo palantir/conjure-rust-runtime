@@ -59,7 +59,8 @@ hyper-util = { version = "0.1", features = [
     "tokio",
 ] }
 rustls-pemfile = "2"
-rustls = { version = "0.23.22", default-features = false, features = [
+# 0.23.44 enables ML-DSA certificates by default.
+rustls = { version = "0.23.44", default-features = false, features = [
     "aws_lc_rs",
     "logging",
     "std",

@@ -969,3 +969,335 @@ async fn pinned_certs_rejects_correct_cert_with_wrong_key() {
 
     join!(server, client);
 }
+
+mod post_quantum {
+    //! Tests against a server using post-quantum authentication.
+    //!
+    //! The PKI in `test/pq` uses ML-DSA-87 throughout, as required by CNSA 2.0, so the server's
+    //! certificate chain and handshake signature can only be verified with ML-DSA. The server
+    //! requires an ML-DSA client certificate, and supports a configurable set of key exchange
+    //! groups.
+
+    use super::*;
+    use conjure_runtime_config::{SecurityConfig, TlsKeyExchangeMode};
+    use hyper::service::service_fn;
+    use rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384;
+    use rustls::crypto::aws_lc_rs::kx_group::{
+        MLKEM1024, MLKEM768, SECP256R1, SECP256R1MLKEM768, SECP384R1, X25519, X25519MLKEM768,
+    };
+    use rustls::crypto::{aws_lc_rs, CryptoProvider, SupportedKxGroup};
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use rustls::server::WebPkiClientVerifier;
+    use rustls::version::TLS13;
+    use rustls::{ProtocolVersion, RootCertStore, ServerConfig};
+    use std::sync::Arc;
+    use tokio_rustls::TlsAcceptor;
+    use witchcraft_metrics::{MetricId, MetricRegistry};
+
+    fn pq_dir() -> PathBuf {
+        test_dir().join("pq")
+    }
+
+    fn certs(path: &Path) -> Vec<CertificateDer<'static>> {
+        CertificateDer::pem_file_iter(path)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn provider(kx_groups: &[&'static dyn SupportedKxGroup]) -> CryptoProvider {
+        CryptoProvider {
+            kx_groups: kx_groups.to_vec(),
+            ..aws_lc_rs::default_provider()
+        }
+    }
+
+    fn acceptor(provider: CryptoProvider) -> TlsAcceptor {
+        let provider = Arc::new(provider);
+
+        let mut roots = RootCertStore::empty();
+        roots.add_parsable_certificates(certs(&pq_dir().join("ca.cer")));
+        // Unlike WebPkiClientVerifier's default, require a client certificate.
+        let client_verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+                .build()
+                .unwrap();
+
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&TLS13])
+            .unwrap()
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(
+                certs(&pq_dir().join("server.cer")),
+                PrivateKeyDer::from_pem_file(pq_dir().join("server-key.pem")).unwrap(),
+            )
+            .unwrap();
+        TlsAcceptor::from(Arc::new(config))
+    }
+
+    async fn server(
+        listener: TcpListener,
+        provider: CryptoProvider,
+        expected_kx_group: &'static dyn SupportedKxGroup,
+    ) {
+        let socket = listener.accept().await.unwrap().0;
+        let stream = acceptor(provider).accept(socket).await.unwrap();
+
+        let connection = stream.get_ref().1;
+        assert_eq!(
+            connection.protocol_version(),
+            Some(ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            connection.negotiated_key_exchange_group().unwrap().name(),
+            expected_kx_group.name(),
+        );
+        assert_eq!(
+            connection.negotiated_cipher_suite().unwrap().suite(),
+            TLS13_AES_256_GCM_SHA384.suite(),
+        );
+        assert!(connection.peer_certificates().is_some());
+
+        http1::Builder::new()
+            .keep_alive(false)
+            .serve_connection(
+                TokioIo::new(stream),
+                service_fn(|_| async { Ok::<_, Infallible>(Response::new(Empty::<Bytes>::new())) }),
+            )
+            .await
+            .unwrap();
+    }
+
+    fn client(
+        port: u16,
+        mode: TlsKeyExchangeMode,
+        security: SecurityConfig,
+        metrics: &Arc<MetricRegistry>,
+    ) -> Client {
+        let config = ServiceConfig::builder()
+            .uris(vec![format!("https://localhost:{port}").parse().unwrap()])
+            .security(security)
+            .max_num_retries(0)
+            .tls_key_exchange_mode(mode)
+            .build();
+
+        Client::builder()
+            .service("service")
+            .user_agent(UserAgent::new(Agent::new("test", "1.0")))
+            .from_config(&config)
+            .metrics(metrics.clone())
+            .build()
+            .unwrap()
+    }
+
+    async fn test(
+        mode: TlsKeyExchangeMode,
+        server_provider: CryptoProvider,
+        expected_kx_group: &'static dyn SupportedKxGroup,
+        security: SecurityConfig,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let metrics = Arc::new(MetricRegistry::new());
+
+        let client = async {
+            let response = client(port, mode, security, &metrics)
+                .send(req().body(AsyncRequestBody::Empty).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        };
+
+        join!(server(listener, server_provider, expected_kx_group), client);
+
+        let handshakes = metrics.meter(
+            MetricId::new("tls.handshake")
+                .with_tag("context", "service")
+                .with_tag("protocol", ProtocolVersion::TLSv1_3.as_str().unwrap())
+                .with_tag("cipher", TLS13_AES_256_GCM_SHA384.suite().as_str().unwrap())
+                .with_tag("keyExchange", expected_kx_group.name().as_str().unwrap()),
+        );
+        assert_eq!(handshakes.count(), 1);
+    }
+
+    fn security() -> SecurityConfig {
+        SecurityConfig::builder()
+            .ca_file(pq_dir().join("ca.cer"))
+            .key_file(pq_dir().join("client-key.pem"))
+            .cert_file(pq_dir().join("client.cer"))
+            .build()
+    }
+
+    /// A server restricted to the CNSA 2.0 suite: ML-DSA-87, ML-KEM-1024, and AES-256-GCM with
+    /// SHA-384.
+    #[tokio::test]
+    async fn cnsa() {
+        let provider = CryptoProvider {
+            cipher_suites: vec![TLS13_AES_256_GCM_SHA384],
+            ..provider(&[MLKEM1024])
+        };
+        test(
+            TlsKeyExchangeMode::PreferPq,
+            provider,
+            MLKEM1024,
+            security(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn mlkem768_kx() {
+        test(
+            TlsKeyExchangeMode::PreferPq,
+            provider(&[MLKEM768]),
+            MLKEM768,
+            security(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn hybrid_kx() {
+        test(
+            TlsKeyExchangeMode::PreferPq,
+            provider(&[X25519MLKEM768]),
+            X25519MLKEM768,
+            security(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn prefers_hybrid_kx() {
+        test(
+            TlsKeyExchangeMode::PreferPq,
+            provider(aws_lc_rs::ALL_KX_GROUPS),
+            X25519MLKEM768,
+            security(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn prefers_secp256r1_hybrid_over_pure_kx() {
+        test(
+            TlsKeyExchangeMode::PreferPq,
+            provider(&[MLKEM1024, MLKEM768, X25519, SECP256R1MLKEM768]),
+            SECP256R1MLKEM768,
+            security(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn prefers_pure_over_classical_kx() {
+        test(
+            TlsKeyExchangeMode::PreferPq,
+            provider(&[X25519, SECP256R1, SECP384R1, MLKEM768, MLKEM1024]),
+            MLKEM1024,
+            security(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn prefer_pq_classical_kx_fallback() {
+        test(
+            TlsKeyExchangeMode::PreferPq,
+            provider(&[X25519, SECP256R1, SECP384R1]),
+            X25519,
+            security(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pinned_cert() {
+        let security = SecurityConfig::builder()
+            .key_file(pq_dir().join("client-key.pem"))
+            .cert_file(pq_dir().join("client.cer"))
+            .push_pinned_certs(std::fs::read_to_string(pq_dir().join("server.cer")).unwrap())
+            .build();
+        test(
+            TlsKeyExchangeMode::PreferPq,
+            provider(&[MLKEM1024]),
+            MLKEM1024,
+            security,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn strict_pq_hybrid_kx() {
+        test(
+            TlsKeyExchangeMode::StrictPq,
+            provider(aws_lc_rs::ALL_KX_GROUPS),
+            X25519MLKEM768,
+            security(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn strict_pq_pure_kx() {
+        test(
+            TlsKeyExchangeMode::StrictPq,
+            provider(&[MLKEM768, MLKEM1024]),
+            MLKEM1024,
+            security(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn strict_pq_rejects_classical_kx() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let metrics = Arc::new(MetricRegistry::new());
+
+        let server = async {
+            let socket = listener.accept().await.unwrap().0;
+            let error = acceptor(provider(&[X25519, SECP256R1, SECP384R1]))
+                .accept(socket)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("NoKxGroupsInCommon"),
+                "{}",
+                error
+            );
+        };
+
+        let client = async {
+            let result = client(port, TlsKeyExchangeMode::StrictPq, security(), &metrics)
+                .send(req().body(AsyncRequestBody::Empty).unwrap())
+                .await;
+            assert!(result.is_err());
+        };
+
+        join!(server, client);
+    }
+
+    #[tokio::test]
+    async fn classical_prefers_classical_kx() {
+        test(
+            TlsKeyExchangeMode::Classical,
+            provider(aws_lc_rs::ALL_KX_GROUPS),
+            X25519,
+            security(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn classical_pq_kx_fallback() {
+        test(
+            TlsKeyExchangeMode::Classical,
+            provider(&[MLKEM1024, MLKEM768, SECP256R1MLKEM768]),
+            SECP256R1MLKEM768,
+            security(),
+        )
+        .await;
+    }
+}

@@ -68,10 +68,11 @@ impl RawClient {
         let connector = TimeoutLayer::new(builder).layer(connector);
         let connector = ProxyConnectorLayer::new(builder)?.layer(connector);
 
-        let provider = Arc::new(provider::provider());
+        let mode = builder.get_tls_key_exchange_mode();
+        let provider = Arc::new(provider::provider(mode));
 
         let builder_stage = ClientConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(provider::protocol_versions(mode))
             .map_err(Error::internal_safe)?;
 
         let unauthed_config = if builder.get_security().pinned_certs().is_empty() {

@@ -167,3 +167,31 @@ fn service_overrides() {
         .build();
     assert_eq!(config.merged_service("foo"), Some(expected));
 }
+
+#[test]
+fn tls_key_exchange_mode() {
+    for (value, expected) in [
+        ("PREFER_PQ", TlsKeyExchangeMode::PreferPq),
+        ("STRICT_PQ", TlsKeyExchangeMode::StrictPq),
+        ("CLASSICAL", TlsKeyExchangeMode::Classical),
+    ] {
+        let config = format!(
+            r#"
+                {{
+                    "services": {{
+                        "foo": {{
+                            "uris": ["http://foo1.com"],
+                            "tls-key-exchange-mode": "{value}"
+                        }}
+                    }}
+                }}
+            "#
+        );
+        let config = serde_json::from_str::<ServicesConfig>(&config).unwrap();
+        let expected = ServiceConfig::builder()
+            .uris(vec!["http://foo1.com".parse().unwrap()])
+            .tls_key_exchange_mode(expected)
+            .build();
+        assert_eq!(config.merged_service("foo"), Some(expected));
+    }
+}
