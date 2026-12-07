@@ -18,13 +18,13 @@
 //! backend's defaults. The backend's defaults change between versions and depend on Cargo features
 //! enabled elsewhere in the dependency graph (e.g. rustls's `prefer-post-quantum`).
 //!
-//! The key exchange groups depend on the configured [`TlsKeyExchangeMode`]. In every mode, hybrid
-//! post-quantum groups are preferred over pure post-quantum groups (MLKEM1024, required by CNSA
-//! 2.0, and then MLKEM768), X25519 is preferred over SECP256R1, and classical SECP384R1 is last.
+//! The key exchange groups depend on the configured [`TlsKeyExchangeMode`]. Hybrid post-quantum
+//! groups are preferred over pure post-quantum groups (MLKEM1024, required by CNSA 2.0, and then
+//! MLKEM768), and X25519 is preferred over SECP384R1, which is preferred over SECP256R1.
 //!
 //! * `PreferPq`: hybrid post-quantum groups, then pure post-quantum groups, then classical groups.
 //! * `StrictPq`: hybrid and pure post-quantum groups only.
-//! * `Classical`: classical groups, then hybrid post-quantum groups, then pure post-quantum groups.
+//! * `Classical`: classical groups only.
 //!
 //! rustls sends a key share for the first group in the ClientHello. If that group is a hybrid and
 //! its classical component is also supported, it additionally sends a key share for the classical
@@ -70,22 +70,14 @@ static PREFER_PQ_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
     MLKEM1024,
     MLKEM768,
     X25519,
-    SECP256R1,
     SECP384R1,
+    SECP256R1,
 ];
 
 static STRICT_PQ_KX_GROUPS: &[&dyn SupportedKxGroup] =
     &[X25519MLKEM768, SECP256R1MLKEM768, MLKEM1024, MLKEM768];
 
-static CLASSICAL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
-    X25519,
-    SECP256R1,
-    SECP384R1,
-    X25519MLKEM768,
-    SECP256R1MLKEM768,
-    MLKEM1024,
-    MLKEM768,
-];
+static CLASSICAL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[X25519, SECP384R1, SECP256R1];
 
 pub fn provider(mode: TlsKeyExchangeMode) -> CryptoProvider {
     let default = aws_lc_rs::default_provider();

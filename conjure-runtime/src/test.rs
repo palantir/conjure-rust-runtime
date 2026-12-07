@@ -1250,15 +1250,17 @@ mod post_quantum {
         .await;
     }
 
-    #[tokio::test]
-    async fn strict_pq_rejects_classical_kx() {
+    async fn test_no_kx_groups_in_common(
+        mode: TlsKeyExchangeMode,
+        server_kx_groups: &[&'static dyn SupportedKxGroup],
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let metrics = Arc::new(MetricRegistry::new());
 
         let server = async {
             let socket = listener.accept().await.unwrap().0;
-            let error = acceptor(provider(&[X25519, SECP256R1, SECP384R1]))
+            let error = acceptor(provider(server_kx_groups))
                 .accept(socket)
                 .await
                 .unwrap_err();
@@ -1270,7 +1272,7 @@ mod post_quantum {
         };
 
         let client = async {
-            let result = client(port, TlsKeyExchangeMode::StrictPq, security(), &metrics)
+            let result = client(port, mode, security(), &metrics)
                 .send(req().body(AsyncRequestBody::Empty).unwrap())
                 .await;
             assert!(result.is_err());
@@ -1280,7 +1282,29 @@ mod post_quantum {
     }
 
     #[tokio::test]
-    async fn classical_prefers_classical_kx() {
+    async fn strict_pq_rejects_classical_kx() {
+        test_no_kx_groups_in_common(
+            TlsKeyExchangeMode::StrictPq,
+            &[X25519, SECP256R1, SECP384R1],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn prefers_secp384r1_over_secp256r1_kx() {
+        for mode in [TlsKeyExchangeMode::PreferPq, TlsKeyExchangeMode::Classical] {
+            test(
+                mode,
+                provider(&[SECP256R1, SECP384R1]),
+                SECP384R1,
+                security(),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn classical_kx() {
         test(
             TlsKeyExchangeMode::Classical,
             provider(aws_lc_rs::ALL_KX_GROUPS),
@@ -1291,12 +1315,10 @@ mod post_quantum {
     }
 
     #[tokio::test]
-    async fn classical_pq_kx_fallback() {
-        test(
+    async fn classical_rejects_pq_kx() {
+        test_no_kx_groups_in_common(
             TlsKeyExchangeMode::Classical,
-            provider(&[MLKEM1024, MLKEM768, SECP256R1MLKEM768]),
-            SECP256R1MLKEM768,
-            security(),
+            &[X25519MLKEM768, SECP256R1MLKEM768, MLKEM1024, MLKEM768],
         )
         .await;
     }

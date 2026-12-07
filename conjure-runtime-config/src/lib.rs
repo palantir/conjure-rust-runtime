@@ -242,8 +242,7 @@ pub enum TlsKeyExchangeMode {
     ///
     /// Post-quantum key exchange requires TLS 1.3, so this mode also disables TLS 1.2.
     StrictPq,
-    /// Prefer classical key exchange algorithms, but use post-quantum algorithms if the server
-    /// does not support any classical algorithms.
+    /// Only use classical key exchange algorithms.
     Classical,
 }
 
