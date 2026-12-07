@@ -73,6 +73,8 @@ pub struct ServicesConfig {
     #[builder(default, into)]
     #[serde(deserialize_with = "de_opt_duration")]
     backoff_slot_size: Option<Duration>,
+    #[builder(default, into)]
+    tls_key_exchange_mode: Option<TlsKeyExchangeMode>,
 }
 
 impl ServicesConfig {
@@ -102,6 +104,10 @@ impl ServicesConfig {
 
         if service.backoff_slot_size.is_none() {
             service.backoff_slot_size = self.backoff_slot_size;
+        }
+
+        if service.tls_key_exchange_mode.is_none() {
+            service.tls_key_exchange_mode = self.tls_key_exchange_mode;
         }
 
         Some(service)
@@ -135,6 +141,11 @@ impl ServicesConfig {
     /// Returns the backoff slot size.
     pub fn backoff_slot_size(&self) -> Option<Duration> {
         self.backoff_slot_size
+    }
+
+    /// Returns the TLS key exchange mode.
+    pub fn tls_key_exchange_mode(&self) -> Option<TlsKeyExchangeMode> {
+        self.tls_key_exchange_mode
     }
 }
 
