@@ -43,7 +43,8 @@ use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -246,6 +247,45 @@ async fn no_retry_after_404() {
         },
     )
     .await;
+}
+
+#[tokio::test]
+async fn no_retry_after_read_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let connections = Arc::new(AtomicUsize::new(0));
+
+    let server = tokio::spawn({
+        let connections = connections.clone();
+        async move {
+            let acceptor = ssl_acceptor();
+            // Hold every connection open without responding.
+            let mut sockets = vec![];
+            loop {
+                let socket = listener.accept().await.unwrap().0;
+                let ssl = Ssl::new(acceptor.context()).unwrap();
+                let mut socket = SslStream::new(ssl, socket).unwrap();
+                Pin::new(&mut socket).accept().await.unwrap();
+                connections.fetch_add(1, Ordering::SeqCst);
+                sockets.push(socket);
+            }
+        }
+    });
+
+    client(STOCK_CONFIG, port, |builder| async move {
+        builder
+            .read_timeout(Duration::from_millis(100))
+            .build()
+            .unwrap()
+            .send(req().body(AsyncRequestBody::Empty).unwrap())
+            .await
+            .err()
+            .unwrap();
+    })
+    .await;
+    server.abort();
+
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
