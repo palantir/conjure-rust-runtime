@@ -162,6 +162,10 @@
 //! only be retried if the body had either not started to be written when the error occurred or if it was successfully
 //! reset for another attempt.
 //!
+//! A request that fails after using up its retries has a `Dialogue-Retries-Exhausted` safe parameter set to `"true"`
+//! on its error, as in [`dialogue`], and so does one whose error response has a `Dialogue-Retries-Exhausted: true`
+//! header because the server used up its own retries.
+//!
 //! ## Metrics
 //!
 //! Clients record metrics to both a standard [`MetricRegistry`] and a `conjure_runtime`-specific

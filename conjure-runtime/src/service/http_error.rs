@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 use crate::errors::{RemoteError, ThrottledError, UnavailableError};
+use crate::service::retry::RETRIES_EXHAUSTED;
 use crate::service::{Layer, Service};
 use crate::{builder, Builder, ServerQos, ServiceError};
 use bytes::{BufMut, BytesMut};
 use conjure_error::{Error, ErrorType, Internal, SerializableError};
 use conjure_http::client::{ConjureRuntime, JsonEncoding};
+use conjure_object::log_safety::AssertLogSafe;
 use futures::StreamExt;
 use http::header::RETRY_AFTER;
 use http::{HeaderMap, Request, Response, StatusCode};
@@ -91,7 +93,12 @@ where
             return Ok(response);
         }
 
-        match response.status() {
+        let retries_exhausted = response
+            .headers()
+            .get(RETRIES_EXHAUSTED)
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"true"));
+
+        let result = match response.status() {
             StatusCode::TOO_MANY_REQUESTS => {
                 let retry_after = response
                     .headers()
@@ -190,6 +197,12 @@ where
 
                 Err(error)
             }
+        };
+
+        if retries_exhausted {
+            result.map_err(|error| error.with_safe_param(RETRIES_EXHAUSTED, AssertLogSafe("true")))
+        } else {
+            result
         }
     }
 }
@@ -314,6 +327,24 @@ mod test {
             _ => panic!("expected a service error"),
         };
         assert_eq!(throttle.duration(), Some(Duration::from_secs(100)));
+    }
+
+    #[tokio::test]
+    async fn retries_exhausted_header_is_recorded() {
+        let service =
+            HttpErrorLayer::new(&Builder::for_test()).layer(service::service_fn(|_| async move {
+                Ok(Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .header(RETRIES_EXHAUSTED, "true")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap())
+            }));
+
+        let error = service.call(Request::new(())).await.err().unwrap();
+        assert!(error
+            .safe_params()
+            .iter()
+            .any(|(key, _)| key == RETRIES_EXHAUSTED));
     }
 
     #[tokio::test]
