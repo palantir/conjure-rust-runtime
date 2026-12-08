@@ -24,6 +24,7 @@ use std::time::Duration;
 pub struct RemoteError {
     pub(crate) status: StatusCode,
     pub(crate) error: Option<SerializableError>,
+    pub(crate) proxy_upstream_request_attempts: u32,
 }
 
 impl fmt::Display for RemoteError {
@@ -60,6 +61,7 @@ impl RemoteError {
 pub struct ThrottledError {
     pub(crate) retry_after: Option<Duration>,
     pub(crate) retryable: bool,
+    pub(crate) proxy_upstream_request_attempts: u32,
 }
 
 impl fmt::Display for ThrottledError {
@@ -74,6 +76,7 @@ impl Error for ThrottledError {}
 #[derive(Debug)]
 pub struct UnavailableError {
     pub(crate) retryable: bool,
+    pub(crate) proxy_upstream_request_attempts: u32,
 }
 
 impl fmt::Display for UnavailableError {

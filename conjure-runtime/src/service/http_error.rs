@@ -91,6 +91,13 @@ where
             return Ok(response);
         }
 
+        let proxy_upstream_request_attempts = response
+            .headers()
+            .get("proxy-upstream-request-attempts")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+
         match response.status() {
             StatusCode::TOO_MANY_REQUESTS => {
                 let retry_after = response
@@ -102,6 +109,7 @@ where
                 let error = ThrottledError {
                     retry_after,
                     retryable: qos_retry_allowed(response.headers()),
+                    proxy_upstream_request_attempts,
                 };
 
                 let e = match self.server_qos {
@@ -117,6 +125,7 @@ where
             StatusCode::SERVICE_UNAVAILABLE => {
                 let error = UnavailableError {
                     retryable: qos_retry_allowed(response.headers()),
+                    proxy_upstream_request_attempts,
                 };
 
                 let e = match self.server_qos {
@@ -169,6 +178,7 @@ where
                 let error = RemoteError {
                     status: parts.status,
                     error,
+                    proxy_upstream_request_attempts,
                 };
                 let log_body = error.error.is_none();
 

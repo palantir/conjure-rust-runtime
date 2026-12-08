@@ -11,7 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-use crate::errors::RemoteError;
+use crate::errors::{RemoteError, UnavailableError};
 use crate::{blocking, Agent, BodyWriter, Builder, Client, ServerQos, ServiceError, UserAgent};
 use bytes::Bytes;
 use conjure_error::NotFound;
@@ -243,6 +243,33 @@ async fn no_retry_after_404() {
                     .status(),
                 &StatusCode::NOT_FOUND,
             );
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn no_retry_after_proxy_exhausts_retries() {
+    // the server's only alive for 1 request, so retries will hit a network error
+    test(
+        STOCK_CONFIG,
+        1,
+        |_| async move {
+            Ok(Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header("Proxy-Upstream-Request-Attempts", "5")
+                .body(Empty::new().boxed())
+                .unwrap())
+        },
+        |builder| async move {
+            let error = builder
+                .build()
+                .unwrap()
+                .send(req().body(AsyncRequestBody::Empty).unwrap())
+                .await
+                .err()
+                .unwrap();
+            assert!(error.cause().is::<UnavailableError>());
         },
     )
     .await;
