@@ -34,7 +34,7 @@ use witchcraft_log::{debug, info};
 /// If `server_qos` is `ServerQos::Propagate429And503ToCaller`, 429 and 503 responses will be turned into Conjure
 /// "throttle" and "service unavailable" errors respectively. Otherwise, they run into service errors. In both cases,
 /// the error's cause will be the `ThrottledError` and `UnavailableError` types respectvely. If a `Retry-After` header
-/// is present on a 429 response it will be included in the error.
+/// is present on a 429 response it will be included in the throttle error.
 ///
 /// If `service_error` is `ServiceError::PropagateToCaller`, Conjure errors returned by the server will be propagated,
 /// with the new `Error` inheriting the incoming error's code, name, instance ID, and parameters. Otherwise it will be
@@ -100,7 +100,6 @@ where
                     .and_then(|s| s.parse().ok())
                     .map(Duration::from_secs);
                 let error = ThrottledError {
-                    retry_after,
                     retryable: qos_retry_allowed(response.headers()),
                 };
 
@@ -264,8 +263,7 @@ mod test {
                 assert_eq!(attempts.load(Ordering::Relaxed), expected_attempts);
                 assert!(matches!(error.kind(), ErrorKind::Service(_)));
                 if status == StatusCode::TOO_MANY_REQUESTS {
-                    let cause = error.cause().downcast_ref::<ThrottledError>().unwrap();
-                    assert_eq!(cause.retry_after, Some(Duration::from_secs(60)));
+                    assert!(error.cause().is::<ThrottledError>());
                 } else {
                     assert!(error.cause().is::<UnavailableError>());
                 }
@@ -290,8 +288,7 @@ mod test {
             ErrorKind::Service(_) => {}
             _ => panic!("expected a service error"),
         }
-        let cause = error.cause().downcast_ref::<ThrottledError>().unwrap();
-        assert_eq!(cause.retry_after, Some(Duration::from_secs(100)));
+        assert!(error.cause().is::<ThrottledError>());
     }
 
     #[tokio::test]
