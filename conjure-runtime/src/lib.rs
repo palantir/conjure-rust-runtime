@@ -162,6 +162,10 @@
 //! only be retried if the body had either not started to be written when the error occurred or if it was successfully
 //! reset for another attempt.
 //!
+//! On native clients, a 308 response with a `Location` header requests an immediate retry using the configured nodes.
+//! The retry limit, body replay requirements, and `Qos-Retry-Hint: do-not-retry` apply. The JavaScript transport
+//! delegates HTTP redirects to Fetch.
+//!
 //! ## Metrics
 //!
 //! Clients record metrics to both a standard [`MetricRegistry`] and a `conjure_runtime`-specific

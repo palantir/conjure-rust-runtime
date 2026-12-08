@@ -578,7 +578,7 @@ pub enum ServerQos {
     /// This is the default behavior.
     AutomaticRetry,
 
-    /// The client will transparently propagate the QoS error without retrying.
+    /// The client will propagate 429 and 503 errors without retrying. RetryOther responses are still retried.
     ///
     /// This is designed for use when an upstream service has better context on how to handle a QoS error. Propagating
     /// the error upstream to that service without retrying allows it to handle retry logic internally.

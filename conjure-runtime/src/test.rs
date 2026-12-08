@@ -216,6 +216,52 @@ async fn retry_after_503() {
 }
 
 #[tokio::test]
+async fn retry_other_reuses_http1_connection_after_an_empty_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        drop(listener); // Both attempts must use the accepted connection.
+        let first = AtomicBool::new(true);
+        let service = hyper::service::service_fn(|_| {
+            let response = if first.swap(false, Ordering::SeqCst) {
+                Response::builder()
+                    .status(StatusCode::PERMANENT_REDIRECT)
+                    .header(http::header::LOCATION, "/other")
+            } else {
+                Response::builder().header(http::header::CONNECTION, "close")
+            };
+            async move { Ok::<_, Infallible>(response.body(Empty::<Bytes>::new()).unwrap()) }
+        });
+        http1::Builder::new()
+            .serve_connection(TokioIo::new(socket), service)
+            .await
+            .unwrap();
+    };
+    let client = async {
+        let client = Builder::for_test()
+            .uri(format!("http://{addr}").parse().unwrap())
+            .max_num_retries(1)
+            .build()
+            .unwrap();
+        let response = client
+            .send(
+                req()
+                    .method(Method::POST)
+                    .uri("/")
+                    .body(AsyncRequestBody::Empty)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    };
+    tokio::time::timeout(Duration::from_secs(10), async { join!(client, server) })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn no_retry_after_404() {
     // the server's only alive for 1 request, so retries will hit a network error
     test(
