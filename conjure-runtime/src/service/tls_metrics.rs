@@ -101,25 +101,23 @@ where
         let stream = ready!(this.future.poll(cx))?;
 
         if let (Some(metrics), MaybeHttpsStream::Https(s)) = (&this.shared.metrics, &stream) {
-            let protocol = s
-                .inner()
-                .get_ref()
-                .1
-                .protocol_version()
-                .expect("session is active");
-            let cipher = s
-                .inner()
-                .get_ref()
-                .1
+            let connection = s.inner().get_ref().1;
+            let protocol = connection.protocol_version().expect("session is active");
+            let cipher = connection
                 .negotiated_cipher_suite()
                 .expect("session is active");
+            // Resumed TLS 1.2 sessions don't perform a key exchange.
+            let key_exchange = connection
+                .negotiated_key_exchange_group()
+                .map_or("none", |g| g.name().as_str().unwrap_or("unknown"));
 
             metrics
                 .meter(
                     MetricId::new("tls.handshake")
                         .with_tag("context", this.shared.service.clone())
                         .with_tag("protocol", protocol.as_str().unwrap_or("unknown"))
-                        .with_tag("cipher", cipher.suite().as_str().unwrap_or("unknown")),
+                        .with_tag("cipher", cipher.suite().as_str().unwrap_or("unknown"))
+                        .with_tag("keyExchange", key_exchange),
                 )
                 .mark(1);
         }

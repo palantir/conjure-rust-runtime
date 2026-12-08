@@ -73,6 +73,8 @@ pub struct ServicesConfig {
     #[builder(default, into)]
     #[serde(deserialize_with = "de_opt_duration")]
     backoff_slot_size: Option<Duration>,
+    #[builder(default, into)]
+    tls_key_exchange_mode: Option<TlsKeyExchangeMode>,
 }
 
 impl ServicesConfig {
@@ -102,6 +104,10 @@ impl ServicesConfig {
 
         if service.backoff_slot_size.is_none() {
             service.backoff_slot_size = self.backoff_slot_size;
+        }
+
+        if service.tls_key_exchange_mode.is_none() {
+            service.tls_key_exchange_mode = self.tls_key_exchange_mode;
         }
 
         Some(service)
@@ -136,6 +142,11 @@ impl ServicesConfig {
     pub fn backoff_slot_size(&self) -> Option<Duration> {
         self.backoff_slot_size
     }
+
+    /// Returns the TLS key exchange mode.
+    pub fn tls_key_exchange_mode(&self) -> Option<TlsKeyExchangeMode> {
+        self.tls_key_exchange_mode
+    }
 }
 
 /// The configuration for an individual service.
@@ -164,6 +175,8 @@ pub struct ServiceConfig {
     backoff_slot_size: Option<Duration>,
     #[builder(default, into)]
     max_num_retries: Option<u32>,
+    #[builder(default, into)]
+    tls_key_exchange_mode: Option<TlsKeyExchangeMode>,
 }
 
 impl ServiceConfig {
@@ -206,6 +219,31 @@ impl ServiceConfig {
     pub fn max_num_retries(&self) -> Option<u32> {
         self.max_num_retries
     }
+
+    /// Returns the TLS key exchange mode.
+    pub fn tls_key_exchange_mode(&self) -> Option<TlsKeyExchangeMode> {
+        self.tls_key_exchange_mode
+    }
+}
+
+/// The key exchange algorithms a client uses to establish TLS connections.
+///
+/// In every mode, hybrid post-quantum algorithms (which combine a post-quantum algorithm with a
+/// classical one) are preferred over pure post-quantum algorithms.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
+pub enum TlsKeyExchangeMode {
+    /// Prefer post-quantum key exchange algorithms, but fall back to classical algorithms if the
+    /// server does not support any post-quantum algorithms.
+    #[default]
+    PreferPq,
+    /// Only use post-quantum key exchange algorithms.
+    ///
+    /// Post-quantum key exchange requires TLS 1.3, so this mode also disables TLS 1.2.
+    StrictPq,
+    /// Only use classical key exchange algorithms.
+    Classical,
 }
 
 /// Security configuration used to communicate with a service.

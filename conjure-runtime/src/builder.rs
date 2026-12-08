@@ -15,7 +15,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use crate::blocking;
 use crate::client::ClientState;
-use crate::config::{ProxyConfig, SecurityConfig, ServiceConfig};
+use crate::config::{ProxyConfig, SecurityConfig, ServiceConfig, TlsKeyExchangeMode};
 use crate::weak_cache::Cached;
 use crate::{Client, HostMetricsRegistry, UserAgent};
 use arc_swap::ArcSwap;
@@ -52,6 +52,7 @@ pub(crate) struct CachedConfig {
     write_timeout: Duration,
     backoff_slot_size: Duration,
     max_num_retries: u32,
+    tls_key_exchange_mode: TlsKeyExchangeMode,
     client_qos: ClientQos,
     server_qos: ServerQos,
     service_error: ServiceError,
@@ -117,6 +118,7 @@ impl Builder<UserAgentStage> {
                 write_timeout: Duration::from_secs(5 * 60),
                 backoff_slot_size: Duration::from_millis(250),
                 max_num_retries: 4,
+                tls_key_exchange_mode: TlsKeyExchangeMode::PreferPq,
                 client_qos: ClientQos::Enabled,
                 server_qos: ServerQos::AutomaticRetry,
                 service_error: ServiceError::WrapInNewError,
@@ -183,6 +185,10 @@ impl Builder<Complete> {
 
         if let Some(max_num_retries) = config.max_num_retries() {
             self = self.max_num_retries(max_num_retries);
+        }
+
+        if let Some(tls_key_exchange_mode) = config.tls_key_exchange_mode() {
+            self = self.tls_key_exchange_mode(tls_key_exchange_mode);
         }
 
         self
@@ -334,6 +340,21 @@ impl Builder<Complete> {
     #[inline]
     pub fn get_max_num_retries(&self) -> u32 {
         self.0.cached.max_num_retries
+    }
+
+    /// Sets the key exchange algorithms used to establish TLS connections.
+    ///
+    /// Defaults to `TlsKeyExchangeMode::PreferPq`.
+    #[inline]
+    pub fn tls_key_exchange_mode(mut self, tls_key_exchange_mode: TlsKeyExchangeMode) -> Self {
+        self.0.cached.tls_key_exchange_mode = tls_key_exchange_mode;
+        self
+    }
+
+    /// Returns the builder's configured TLS key exchange mode.
+    #[inline]
+    pub fn get_tls_key_exchange_mode(&self) -> TlsKeyExchangeMode {
+        self.0.cached.tls_key_exchange_mode
     }
 
     /// Sets the client's internal rate limiting behavior.

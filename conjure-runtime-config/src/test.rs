@@ -64,7 +64,8 @@ fn root_defaults() {
                 }
             },
             "connect-timeout": "11 seconds",
-            "read-timeout": "3 minutes"
+            "read-timeout": "3 minutes",
+            "tls-key-exchange-mode": "STRICT_PQ"
         }
     "#;
     let config = serde_json::from_str::<ServicesConfig>(config).unwrap();
@@ -83,6 +84,7 @@ fn root_defaults() {
         ))
         .connect_timeout(Duration::from_secs(11))
         .read_timeout(Duration::from_secs(3 * 60))
+        .tls_key_exchange_mode(TlsKeyExchangeMode::StrictPq)
         .build();
     assert_eq!(config.merged_service("foo"), Some(expected));
 }
@@ -135,7 +137,8 @@ fn service_overrides() {
                         "type": "direct"
                     },
                     "connect-timeout": "13 seconds",
-                    "read-timeout": "2 minutes"
+                    "read-timeout": "2 minutes",
+                    "tls-key-exchange-mode": "CLASSICAL"
                 }
             },
             "security": {
@@ -150,7 +153,8 @@ fn service_overrides() {
                 }
             },
             "connect-timeout": "11 seconds",
-            "read-timeout": "3 minutes"
+            "read-timeout": "3 minutes",
+            "tls-key-exchange-mode": "STRICT_PQ"
         }
     "#;
     let config = serde_json::from_str::<ServicesConfig>(config).unwrap();
@@ -164,6 +168,35 @@ fn service_overrides() {
         .proxy(ProxyConfig::Direct)
         .connect_timeout(Duration::from_secs(13))
         .read_timeout(Duration::from_secs(2 * 60))
+        .tls_key_exchange_mode(TlsKeyExchangeMode::Classical)
         .build();
     assert_eq!(config.merged_service("foo"), Some(expected));
+}
+
+#[test]
+fn tls_key_exchange_mode() {
+    for (value, expected) in [
+        ("PREFER_PQ", TlsKeyExchangeMode::PreferPq),
+        ("STRICT_PQ", TlsKeyExchangeMode::StrictPq),
+        ("CLASSICAL", TlsKeyExchangeMode::Classical),
+    ] {
+        let config = format!(
+            r#"
+                {{
+                    "services": {{
+                        "foo": {{
+                            "uris": ["http://foo1.com"],
+                            "tls-key-exchange-mode": "{value}"
+                        }}
+                    }}
+                }}
+            "#
+        );
+        let config = serde_json::from_str::<ServicesConfig>(&config).unwrap();
+        let expected = ServiceConfig::builder()
+            .uris(vec!["http://foo1.com".parse().unwrap()])
+            .tls_key_exchange_mode(expected)
+            .build();
+        assert_eq!(config.merged_service("foo"), Some(expected));
+    }
 }
