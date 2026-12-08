@@ -557,6 +557,8 @@ impl Builder<Complete> {
 pub enum ClientQos {
     /// Enable client side rate limiting.
     ///
+    /// A request that waits more than 8 hours for the rate limiter fails without being retried.
+    ///
     /// This is the default behavior.
     Enabled,
 
