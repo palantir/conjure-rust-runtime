@@ -45,6 +45,6 @@ where
             .detach();
         spans::add_request_tags(&mut span, &req);
 
-        HttpSpanFuture::new(self.inner.call(req), span)
+        HttpSpanFuture::new(self.inner.call(req), span, |error| error)
     }
 }

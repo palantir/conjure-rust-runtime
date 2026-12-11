@@ -19,6 +19,20 @@ use std::fmt;
 #[derive(Debug)]
 pub struct RawClientError(pub Box<dyn error::Error + Sync + Send>);
 
+impl RawClientError {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn is_connect(&self) -> bool {
+        self.0
+            .downcast_ref::<hyper_util::client::legacy::Error>()
+            .is_some_and(|e| e.is_connect())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn is_connect(&self) -> bool {
+        false
+    }
+}
+
 impl fmt::Display for RawClientError {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt.write_str("raw HTTP client error")

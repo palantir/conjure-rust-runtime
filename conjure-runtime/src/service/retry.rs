@@ -41,7 +41,8 @@ use witchcraft_log::info;
 ///
 /// Requests that fail with a retryable cause of `ThrottledError` or `UnavailableError` will be retried. Requests failing with
 /// a cause of `RawClientError` or `RemoteError` and a status code of `INTERNAL_SERVER_ERROR` will be retried if the
-/// request is considered idempotent. This is configured by the `Idempotency` enum.
+/// request is considered idempotent. This is configured by the `Idempotency` enum. Native clients can retry any
+/// method if establishing the connection fails before sending the request.
 ///
 /// The layer retries up to a specified maximum number of times, applying exponential backoff with full jitter in
 /// between each attempt.
@@ -181,9 +182,10 @@ where
             .detach();
         spans::add_request_tags(&mut span, &req);
 
-        match HttpSpanFuture::new(self.send_raw(req), span).await {
+        match HttpSpanFuture::new(self.send_raw(req), span, AttemptError::as_ref).await {
             Ok(response) => Ok(AttemptOutcome::Ok(response)),
-            Err(error) => {
+            Err(AttemptError::Body(error)) => Err(error),
+            Err(AttemptError::Service(error)) => {
                 // we don't want to retry after propagated QoS errors
                 match error.kind() {
                     ErrorKind::Service(_) => {}
@@ -209,7 +211,11 @@ where
                         error,
                         retry_after: None,
                     })
-                } else if self.idempotent && error.cause().is::<RawClientError>() {
+                } else if error
+                    .cause()
+                    .downcast_ref::<RawClientError>()
+                    .is_some_and(|e| self.idempotent || e.is_connect())
+                {
                     Ok(AttemptOutcome::Retry {
                         error,
                         retry_after: None,
@@ -235,7 +241,7 @@ where
     async fn send_raw(
         &mut self,
         req: Request<AsyncRequestBody<'_, BodyWriter>>,
-    ) -> Result<S::Response, Error> {
+    ) -> Result<S::Response, AttemptError> {
         let (parts, body) = req.into_parts();
         let (body, writer) = RawRequestBody::new(body);
         let req = Request::from_parts(parts, body);
@@ -245,7 +251,7 @@ where
 
         match (body_result, response_result) {
             (Ok(()), Ok(response)) => Ok(response),
-            (Ok(()), Err(e)) => Err(e),
+            (Ok(()), Err(e)) => Err(AttemptError::Service(e)),
             (Err(e), Ok(response)) => {
                 info!(
                     "body write reported an error on a successful request",
@@ -259,15 +265,15 @@ where
 
     // An error in the body write will cause an error on the hyper side, and vice versa. To pick the right one, we see
     // if the hyper error was due to the body write aborting or not.
-    fn deconflict_errors(&self, body_error: Error, hyper_error: Error) -> Error {
+    fn deconflict_errors(&self, body_error: Error, hyper_error: Error) -> AttemptError {
         let mut cause: &(dyn error::Error + 'static) = hyper_error.cause();
         loop {
             if cause.is::<RequestBodyError>() {
-                return body_error;
+                return AttemptError::Body(body_error);
             }
             cause = match cause.source() {
                 Some(cause) => cause,
-                None => return hyper_error,
+                None => return AttemptError::Service(hyper_error),
             };
         }
     }
@@ -353,6 +359,19 @@ impl AsyncWriteBody<BodyWriter> for ResetTrackingBodyWriter<'_, '_, '_> {
     }
 }
 
+enum AttemptError {
+    Body(Error),
+    Service(Error),
+}
+
+impl AsRef<Error> for AttemptError {
+    fn as_ref(&self) -> &Error {
+        match self {
+            Self::Body(error) | Self::Service(error) => error,
+        }
+    }
+}
+
 enum AttemptOutcome<R> {
     Ok(R),
     Retry {
@@ -365,11 +384,18 @@ enum AttemptOutcome<R> {
 mod test {
     use super::*;
     use crate::service;
+    use crate::service::http_error::HttpErrorLayer;
     use crate::service::raw::RawRequestBodyInner;
     use crate::BodyWriter;
     use bytes::Bytes;
     use http::Method;
-    use http_body_util::BodyExt;
+    use http_body_util::{BodyExt, Empty as EmptyBody};
+    use hyper_util::client::legacy::{connect::HttpConnector, Client};
+    use hyper_util::rt::TokioExecutor;
+    use std::io;
+    use std::io::ErrorKind::{ConnectionRefused, TimedOut};
+    use std::iter::Empty;
+    use std::net::SocketAddr;
     use std::pin::pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::AsyncWriteExt;
@@ -513,16 +539,23 @@ mod test {
         ) -> Result<(), Error> {
             w.write_all(b"hello ").await.unwrap();
             w.flush().await.unwrap();
-            Err(Error::internal_safe("uh oh"))
+            let service =
+                HttpErrorLayer::new(&Builder::for_test()).layer(service::service_fn(|_| async {
+                    Ok(Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .body(String::new())
+                        .unwrap())
+                }));
+            service.call(Request::new(())).await.map(|_| ())
         }
 
         async fn reset(self: Pin<&mut Self>) -> bool {
-            false
+            panic!("an error from the streaming writer must not replay the request")
         }
     }
 
     #[tokio::test]
-    async fn streamed_body_error() {
+    async fn streamed_body_qos_error_is_returned_to_the_caller() {
         let service = RetryLayer::new(&Builder::for_test()).layer(service::service_fn(
             |req: Request<RawRequestBody>| async move {
                 req.into_body()
@@ -542,7 +575,7 @@ mod test {
             .unwrap();
         let err = service.call(request).await.err().unwrap();
 
-        assert_eq!(err.cause().to_string(), "uh oh");
+        assert!(err.cause().is::<UnavailableError>());
     }
 
     struct RetryingBody {
@@ -783,6 +816,92 @@ mod test {
             .unwrap();
         let err = service.call(request).await.err().unwrap();
         assert_eq!(err.cause().to_string(), "blammo");
+    }
+
+    async fn connector_error(kind: io::ErrorKind) -> Error {
+        // Inject the I/O failure before opening a socket, preserving Hyper's real connector error chain.
+        let resolver = tower_util::service_fn(move |_| {
+            future::err::<Empty<SocketAddr>, _>(io::Error::from(kind))
+        });
+        let client = Client::builder(TokioExecutor::new())
+            .build::<_, EmptyBody<Bytes>>(HttpConnector::new_with_resolver(resolver));
+        let error = client
+            .get("http://service.test/".parse().unwrap())
+            .await
+            .unwrap_err();
+        Error::internal_safe(RawClientError(Box::new(error)))
+    }
+
+    #[tokio::test]
+    async fn post_retries_connect_errors_within_budget() {
+        for (kind, retries, expected_attempts) in [
+            (TimedOut, 1, 2),
+            (ConnectionRefused, 1, 2),
+            (TimedOut, 0, 1),
+            (ConnectionRefused, 0, 1),
+        ] {
+            let attempts = AtomicUsize::new(0);
+            let service = RetryLayer::new(
+                &Builder::for_test()
+                    .max_num_retries(retries)
+                    .backoff_slot_size(Duration::ZERO),
+            )
+            .layer(service::service_fn(|req: Request<RawRequestBody>| async {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(connector_error(kind).await);
+                }
+                assert_eq!(
+                    req.into_body().collect().await.unwrap().to_bytes(),
+                    "report"
+                );
+                Ok(Response::new(()))
+            }));
+            let request = Request::builder()
+                .method(Method::POST)
+                .extension(endpoint())
+                .body(AsyncRequestBody::Fixed(Bytes::from_static(b"report")))
+                .unwrap();
+            assert_eq!(service.call(request).await.is_ok(), expected_attempts == 2);
+            assert_eq!(attempts.load(Ordering::SeqCst), expected_attempts);
+        }
+    }
+
+    struct NestedConnectTimeout;
+
+    impl AsyncWriteBody<BodyWriter> for NestedConnectTimeout {
+        async fn write_body(self: Pin<&mut Self>, _: Pin<&mut BodyWriter>) -> Result<(), Error> {
+            Err(connector_error(TimedOut).await)
+        }
+
+        async fn reset(self: Pin<&mut Self>) -> bool {
+            panic!("must not replay a POST after its writer started")
+        }
+    }
+
+    #[tokio::test]
+    async fn post_does_not_retry_connect_timeout_from_body_writer() {
+        let service = RetryLayer::new(&Builder::for_test()).layer(service::service_fn(
+            |req: Request<RawRequestBody>| async move {
+                req.into_body()
+                    .collect()
+                    .await
+                    .map_err(Error::internal_safe)?;
+                Ok(Response::new(()))
+            },
+        ));
+        let req = Request::builder()
+            .method(Method::POST)
+            .extension(endpoint())
+            .body(AsyncRequestBody::Streaming(BoxAsyncWriteBody::new(
+                NestedConnectTimeout,
+            )))
+            .unwrap();
+        let error = service.call(req).await.unwrap_err();
+        assert!(error
+            .cause()
+            .downcast_ref::<RawClientError>()
+            .unwrap()
+            .is_connect());
     }
 
     #[tokio::test]
