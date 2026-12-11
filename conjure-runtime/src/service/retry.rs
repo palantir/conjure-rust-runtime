@@ -31,7 +31,6 @@ use futures::future;
 use http::request::Parts;
 use http::{Request, Response, StatusCode};
 use rand::RngExt;
-use std::borrow::Borrow;
 use std::error;
 use std::future::Future;
 use std::pin::Pin;
@@ -183,7 +182,7 @@ where
             .detach();
         spans::add_request_tags(&mut span, &req);
 
-        match HttpSpanFuture::new(self.send_raw(req), span).await {
+        match HttpSpanFuture::new(self.send_raw(req), span, AttemptError::as_ref).await {
             Ok(response) => Ok(AttemptOutcome::Ok(response)),
             Err(AttemptError::Body(error)) => Err(error),
             Err(AttemptError::Service(error)) => {
@@ -357,8 +356,8 @@ enum AttemptError {
     Service(Error),
 }
 
-impl Borrow<Error> for AttemptError {
-    fn borrow(&self) -> &Error {
+impl AsRef<Error> for AttemptError {
+    fn as_ref(&self) -> &Error {
         match self {
             Self::Body(error) | Self::Service(error) => error,
         }

@@ -17,7 +17,6 @@ use conjure_http::client::Endpoint;
 use futures::ready;
 use http::{Request, Response, StatusCode};
 use pin_project::pin_project;
-use std::borrow::Borrow;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -36,25 +35,30 @@ pub fn add_request_tags<A, B>(span: &mut OpenSpan<A>, request: &Request<B>) {
 }
 
 #[pin_project]
-pub struct HttpSpanFuture<F> {
+pub struct HttpSpanFuture<F, M> {
     #[pin]
     inner: F,
     span: Option<OpenSpan<Detached>>,
+    error_ref: M,
 }
 
-impl<F> HttpSpanFuture<F> {
-    pub fn new(inner: F, span: OpenSpan<Detached>) -> Self {
+impl<F, M> HttpSpanFuture<F, M> {
+    pub fn new<E>(inner: F, span: OpenSpan<Detached>, error_ref: M) -> Self
+    where
+        M: Fn(&E) -> &Error,
+    {
         HttpSpanFuture {
             inner,
             span: Some(span),
+            error_ref,
         }
     }
 }
 
-impl<F, B, E> Future for HttpSpanFuture<F>
+impl<F, B, E, M> Future for HttpSpanFuture<F, M>
 where
     F: Future<Output = Result<Response<B>, E>>,
-    E: Borrow<Error>,
+    M: Fn(&E) -> &Error,
 {
     type Output = F::Output;
 
@@ -77,7 +81,7 @@ where
                 span.tag("http.status_code", response.status().as_str());
             }
             Err(e) => {
-                let e = e.borrow();
+                let e = (this.error_ref)(e);
                 span.tag("outcome", "failure");
 
                 #[allow(clippy::manual_map)] // cleaner as-is
